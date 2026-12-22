@@ -20,13 +20,13 @@ mod route;
 mod settings;
 mod windows_keys;
 
-use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use mwb_protocol::channel::{Channel, Purpose, Role};
 use mwb_protocol::config::{self, Config};
 use mwb_protocol::drag_drop::{DragAction, DragDropState};
 use mwb_protocol::input_handling::{handle_keyboard, handle_mouse, release_keys, KeyboardState, LockComboDetector, MouseState, ScreenEdge, LLKHF_UP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
@@ -212,7 +212,8 @@ fn set_socket_timeouts(stream: &TcpStream) {
 /// Deliberately narrower than the Linux build otherwise: no image
 /// clipboard/lock/file handling yet. Returns (via `?`) on any I/O error so
 /// the caller reconnects/re-accepts. `handshook` is set once the peer
-/// answers our handshake challenge correctly, i.e. it's a PC we can work
+/// proves it has the key (on v0.102 by answering our handshake challenge,
+/// on v0.103+ by setting up the connection), i.e. it's a PC we can work
 /// with (reachable, same key, knows this machine).
 fn run_session(
     stream: &mut TcpStream,
@@ -227,20 +228,21 @@ fn run_session(
         eprintln!("[client] Couldn't turn on TCP keepalive: {e}");
     }
     let magic_number = get_24bit_hash(&cfg.security_key);
-    let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(stream, &cfg.security_key)?;
+    let role = if cg.is_some() { Role::Client } else { Role::Server };
+    let mut channel = Channel::open(stream, &cfg.security_key, role, Purpose::Messages)?;
 
     let our_machine1_4: [u32; 4] = {
         let mut r = rand::rng();
         [r.random(), r.random(), r.random(), r.random()]
     };
     let mut handshake = build_handshake(1, cfg.machine_id, our_machine1_4, &cfg.machine_name);
-    finalize_send_buf(&mut handshake, magic_number);
-    for _ in 0..10 {
-        let ct = cipher.encrypt(&mut write_chain, &handshake);
-        stream.write_all(&ct)?;
+    // v0.103+ takes exactly one, and drops the connection on another.
+    let handshakes = if channel.peer_is_proven() { 1 } else { 10 };
+    for _ in 0..handshakes {
+        channel.send_package(stream, magic_number, &mut handshake)?;
     }
     let our_flipped: [u32; 4] = our_machine1_4.map(|v| !v);
-    println!("[client] Handshake sent, entering receive loop.");
+    println!("[client] Handshake sent ({} protocol), entering receive loop.", channel.version_name());
 
     let mut kb_state = KeyboardState::new();
     let mut mouse_state = MouseState::new(cfg.windows_side.as_deref().and_then(ScreenEdge::parse), cfg.neighbor_edges());
@@ -280,8 +282,7 @@ fn run_session(
                 && let Some(windows_id) = controller
             {
                 let mut pkg = build_next_machine(next_clip_id, cfg.machine_id, windows_id, 32767, 32767, windows_id);
-                finalize_send_buf(&mut pkg, magic_number);
-                stream.write_all(&cipher.encrypt(&mut write_chain, &pkg))?;
+                channel.send_package(stream, magic_number, &mut pkg)?;
                 println!("[client] {} Handed control back to Windows.", timestamp());
                 // Let it switch before the connection closes.
                 std::thread::sleep(Duration::from_millis(150));
@@ -349,13 +350,13 @@ fn run_session(
             match latest {
                 Some(ClipboardEvent::Text(text)) => {
                     let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &text);
-                    stream.write_all(&encrypt_packages(&cipher, &mut write_chain, magic_number, packages))?;
+                    channel.send_packages(stream, magic_number, packages)?;
                     println!("[client] Sent clipboard text ({} chars) to peer.", text.chars().count());
                 }
                 Some(ClipboardEvent::Image(png_bytes)) => {
                     let len = png_bytes.len();
                     let packages = build_clipboard_image_packages(&mut next_clip_id, cfg.machine_id, &png_bytes);
-                    stream.write_all(&encrypt_packages(&cipher, &mut write_chain, magic_number, packages))?;
+                    channel.send_packages(stream, magic_number, packages)?;
                     println!("[client] Sent clipboard image ({len} bytes) to peer.");
                 }
                 Some(ClipboardEvent::Files(paths)) if !powertoys_only && companion::link().is_some_and(|l| l.is_connected()) && {
@@ -380,7 +381,7 @@ fn run_session(
                             println!("{} [file-copy] {} files copied, only the first can be pasted on Windows.", timestamp(), files.len());
                         }
                         clipboard::set_pending_copy(shared, Outbound::Files(vec![first.clone()]));
-                        clipboard::announce_big(stream, &cipher, &mut write_chain, magic_number, cfg.machine_id, clipboard::peer_machine_id(shared))?;
+                        clipboard::announce_big(stream, &mut channel, magic_number, cfg.machine_id, clipboard::peer_machine_id(shared))?;
                         println!("{} [file-copy] Copied {}, announced to Windows.", timestamp(), first.display());
                     }
                 }
@@ -388,14 +389,13 @@ fn run_session(
                     if let Some(png) = preview {
                         let len = png.len();
                         let packages = build_clipboard_image_packages(&mut next_clip_id, cfg.machine_id, &png);
-                        stream.write_all(&encrypt_packages(&cipher, &mut write_chain, magic_number, packages))?;
+                        channel.send_packages(stream, magic_number, packages)?;
                         println!("[client] Sent a downscaled clipboard image ({len} bytes) to peer, the full-size one follows.");
                     }
                     clipboard::set_pending_copy(shared, Outbound::Image(path));
                     clipboard::announce_big(
                         stream,
-                        &cipher,
-                        &mut write_chain,
+                        &mut channel,
                         magic_number,
                         cfg.machine_id,
                         clipboard::peer_machine_id(shared),
@@ -412,21 +412,16 @@ fn run_session(
         // waiting for the next package. A dead peer is caught by TCP
         // keepalive (set above), which makes the socket readable with an
         // error, or else by nothing arriving for SOCKET_TIMEOUT.
-        if !mwb_protocol::net::wait_for_package(stream, INPUT_LOOP_TICK, &mut last_data, SOCKET_TIMEOUT)? {
+        if !channel.has_unread() && !mwb_protocol::net::wait_for_package(stream, INPUT_LOOP_TICK, &mut last_data, SOCKET_TIMEOUT)? {
             continue;
         }
-        let mut ct = [0u8; PACKAGE_SIZE];
-        stream.read_exact(&mut ct)?;
-        let mut pt = cipher.decrypt(&mut read_chain, &ct);
-        let package_type = pt[0];
-        let valid = validate_and_clean_recv_buf(&mut pt, magic_number);
-
-        let mut full = pt.clone();
+        let mut full = vec![0u8; PACKAGE_SIZE];
+        channel.receive(stream, &mut full)?;
+        let package_type = full[0];
+        let valid = validate_and_clean_recv_buf(&mut full, magic_number);
         if is_big_package(package_type) {
-            let mut ct2 = [0u8; PACKAGE_SIZE];
-            stream.read_exact(&mut ct2)?;
-            let pt2 = cipher.decrypt(&mut read_chain, &ct2);
-            full.extend_from_slice(&pt2);
+            full.resize(PACKAGE_SIZE_EX, 0);
+            channel.receive(stream, &mut full[PACKAGE_SIZE..])?;
         }
         if !valid {
             // A peer using a different security key looks exactly like this:
@@ -446,7 +441,7 @@ fn run_session(
             continue;
         }
         // Nothing but the handshake counts until the peer has answered our
-        // challenge: a replayed or redirected stream must not inject input.
+        // challenge (or, on v0.103+, said who it is): a replayed or redirected stream must not inject input.
         if !*handshook && !matches!(package_type, PACKAGE_TYPE_HANDSHAKE | PACKAGE_TYPE_HANDSHAKE_ACK) {
             if !ignored_before_handshake {
                 println!("{} [client] Ignoring packages until the peer answers the handshake challenge.", timestamp());
@@ -460,12 +455,21 @@ fn run_session(
         }
 
         match package_type {
+            // On v0.103+ this only says who the peer is: it has already
+            // proven the key, and an ack would end the connection.
+            PACKAGE_TYPE_HANDSHAKE if channel.peer_is_proven() => {
+                let peer = String::from_utf8_lossy(&full[32..64]).trim_end().to_string();
+                println!("[client] Connected to {peer}, it identified itself.");
+                if !*handshook && cfg.self_register {
+                    announce_self(stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
+                }
+                *handshook = true;
+                config::write_status(true, &peer, "Connected");
+            }
             PACKAGE_TYPE_HANDSHAKE => {
                 println!("[client] Replying to peer's Handshake with HandshakeAck.");
                 let mut ack = build_handshake_ack(&full, cfg.machine_id, &cfg.machine_name);
-                finalize_send_buf(&mut ack, magic_number);
-                let ct = cipher.encrypt(&mut write_chain, &ack);
-                stream.write_all(&ct)?;
+                channel.send_package(stream, magic_number, &mut ack)?;
             }
             PACKAGE_TYPE_HANDSHAKE_ACK => {
                 let m1 = unpack_u32_le(&full, 16);
@@ -475,18 +479,8 @@ fn run_session(
                 let matched =
                     m1 == our_flipped[0] && m2 == our_flipped[1] && m3 == our_flipped[2] && m4 == our_flipped[3];
                 println!("[client] HandshakeAck received, challenge match: {matched}");
-                // Announce this machine once per connection, if asked to
-                // (see Config::self_register).
                 if matched && !*handshook && cfg.self_register {
-                    match build_heartbeat(next_clip_id, cfg.machine_id, &cfg.machine_name) {
-                        Ok(mut hb) => {
-                            next_clip_id = next_clip_id.wrapping_add(1);
-                            finalize_send_buf(&mut hb, magic_number);
-                            stream.write_all(&cipher.encrypt(&mut write_chain, &hb))?;
-                            println!("[client] Announced this machine to Windows (self_register is on).");
-                        }
-                        Err(why) => println!("[client] Not announcing this machine to Windows: {why}."),
-                    }
+                    announce_self(stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
                 }
                 *handshook |= matched;
                 let peer = String::from_utf8_lossy(&full[32..64]).trim_end().to_string();
@@ -509,7 +503,7 @@ fn run_session(
                     if flags == WM_MOUSEMOVE
                         && mwb_protocol::net::is_absolute_move(&full)
                         && !MouseState::near_edge(x, y)
-                        && mwb_protocol::net::next_is_absolute_move(stream, &cipher, &read_chain, magic_number)
+                        && channel.next_is_absolute_move(stream, magic_number)
                     {
                         mouse_state.note_skipped();
                         continue;
@@ -555,9 +549,7 @@ fn run_session(
                         let windows_id = unpack_u32_le(&full, 8);
                         let mut pkg = build_next_machine(next_clip_id, cfg.machine_id, windows_id, back.x, back.y, back.to.unwrap_or(windows_id));
                         next_clip_id = next_clip_id.wrapping_add(1);
-                        finalize_send_buf(&mut pkg, magic_number);
-                        let ct = cipher.encrypt(&mut write_chain, &pkg);
-                        stream.write_all(&ct)?;
+                        channel.send_package(stream, magic_number, &mut pkg)?;
                     }
                 }
             }
@@ -682,7 +674,7 @@ fn run_session(
                         }
                         DragAction::DropCancelled => incoming.cancelled(cg),
                         DragAction::CheckOutgoingDrag { to } => {
-                            offer_outgoing_drag(stream, &cipher, &mut write_chain, magic_number, cfg.machine_id, to, &mut next_clip_id, cg, &drag_out, shared)?;
+                            offer_outgoing_drag(stream, &mut channel, magic_number, cfg.machine_id, to, &mut next_clip_id, cg, &drag_out, shared)?;
                         }
                         _ => {}
                     }
@@ -767,6 +759,19 @@ fn run_session(
     }
 }
 
+/// Announces this machine, once per connection (see Config::self_register).
+fn announce_self(stream: &mut TcpStream, channel: &mut Channel, magic_number: u32, cfg: &Config, next_id: &mut u32) -> std::io::Result<()> {
+    match build_heartbeat(*next_id, cfg.machine_id, &cfg.machine_name) {
+        Ok(mut hb) => {
+            *next_id = next_id.wrapping_add(1);
+            channel.send_package(stream, magic_number, &mut hb)?;
+            println!("[client] Announced this machine to Windows (self_register is on).");
+        }
+        Err(why) => println!("[client] Not announcing this machine to Windows: {why}."),
+    }
+    Ok(())
+}
+
 /// Windows saw the cursor leave this Mac with the left button held and asks
 /// whether a file is being dragged (ExplorerDragDrop). If one is, offer it
 /// to machine `to` the way real MWB does (DragDropStep06: a ClipboardDragDrop
@@ -776,8 +781,7 @@ fn run_session(
 #[allow(clippy::too_many_arguments)]
 fn offer_outgoing_drag(
     stream: &mut TcpStream,
-    cipher: &CbcState,
-    write_chain: &mut [u8; 16],
+    channel: &mut Channel,
     magic_number: u32,
     my_id: u32,
     to: u32,
@@ -807,8 +811,7 @@ fn offer_outgoing_drag(
     for (package_type, des) in [(PACKAGE_TYPE_CLIPBOARD_DRAG_DROP, ID_ALL), (PACKAGE_TYPE_CLIPBOARD_DRAG_DROP_OPERATION, to)] {
         let mut pkg = build_drag_drop_package(package_type, *next_id, my_id, des);
         *next_id = next_id.wrapping_add(1);
-        finalize_send_buf(&mut pkg, magic_number);
-        stream.write_all(&cipher.encrypt(write_chain, &pkg))?;
+        channel.send_package(stream, magic_number, &mut pkg)?;
     }
     cg.cancel_drag();
     println!("{} [drag-out] Dragging {} to Windows ({}); sent when dropped there.", timestamp(), if names.len() == 1 { "1 file".to_string() } else { format!("{} files", names.len()) }, names.join(", "));

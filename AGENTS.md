@@ -45,7 +45,8 @@ turns MWB's Mouse/Keyboard packages into local input.
 
 `daemon/` is a Cargo workspace with three crates:
 
-- `daemon/protocol/` (`mwb_protocol`): everything OS-agnostic. Crypto,
+- `daemon/protocol/` (`mwb_protocol`): everything OS-agnostic. Crypto
+  (`channel.rs` speaks v0.102 and v0.103+, whichever the PC does),
   framing, handshake, clipboard chunking, file-transfer framing,
   Mouse/Keyboard decoding (`input_handling.rs`), Windows VK to evdev
   translation (`vk_keycode.rs`), drag-and-drop packages (`drag_drop.rs`) and
@@ -65,7 +66,7 @@ turns MWB's Mouse/Keyboard packages into local input.
 Windows PC that takes over file drag-and-drop from PowerToys (whose
 "Transfer file" must then be off): multi-file drags both ways, and drops
 into any Windows app. The bridge connects to it on port 15102 with MWB's
-encryption; `daemon/protocol/src/companion.rs` and
+v0.102 encryption (whatever PowerToys itself is on); `daemon/protocol/src/companion.rs` and
 `windows/companion/Protocol.cs` are the two ends of that protocol and must
 stay in step. Build it on the Mac with the .NET 8 SDK (`~/.dotnet/dotnet
 build -c Release` in that folder) and install it with
@@ -87,9 +88,12 @@ Network facts that matter:
 
 - Windows' message server is on port **15101** (not 15100). The clipboard and
   file server is on 15100.
-- **PowerToys v0.102 or newer is required.** Each TCP direction starts with a
-  cleartext 16-byte salt and IV, and the AES key is
-  PBKDF2-SHA512(key, salt, 100000). Only this scheme is implemented.
+- **PowerToys v0.102 or newer is required.** v0.103 replaced v0.102's
+  AES-CBC streams with AES-GCM records, one Handshake each way without acks,
+  and an explicit end to every transfer. Neither speaks the other's version,
+  but both send first, so `Channel::open` waits for the PC's first bytes and
+  picks. When a PowerToys update breaks the bridge, diff
+  `src/modules/MouseWithoutBorders/App` between the two release tags first.
 - Windows never opens a connection back to the bridge. To pull clipboard
   data or a file from us it sends a `ClipboardAsk` (type 78), and we connect
   to its port 15100 and push. See PROTOCOL.md's ClipboardAsk section.
@@ -176,8 +180,8 @@ From `daemon/`:
 
 Most work since early November 2026 went into the macOS build. On Linux:
 
-- **The v0.102 encryption is untested.** The Linux daemon was only
-  type-checked after that change and has never connected to a v0.102+
+- **The v0.102 and v0.103 encryption are untested.** The Linux daemon was
+  only type-checked after those changes and has never connected to a v0.102+
   PowerToys. Test this first.
 - **`ClipboardAsk` isn't answered.** Linux drops type 78, which is most
   likely why copying files and big images from Linux to Windows doesn't work

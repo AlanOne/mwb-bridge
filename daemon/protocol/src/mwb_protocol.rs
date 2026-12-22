@@ -1,4 +1,4 @@
-// Shared MWB (PowerToys v0.102+) protocol primitives (crypto, framing, packet
+// Shared MWB (PowerToys v0.102) protocol primitives (crypto, framing, packet
 // building/parsing) — see PROTOCOL.md for the full spec and why each piece
 // is the way it is. Extracted from the original mwb_probe.rs test client so
 // the real daemon doesn't duplicate this.
@@ -143,12 +143,13 @@ pub fn utf16le_bytes(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 
-// Per-connection encryption, PowerToys v0.102+ (Encryption.cs, #48742 and
-// #49600): each direction starts with a cleartext header of a random salt
+// Per-connection encryption, PowerToys v0.102 (Encryption.cs, #48742 and
+// #49600), which the companion link uses too (v0.103 replaced it for MWB
+// itself, see `channel`): each direction starts with a cleartext header of a random salt
 // and a random IV, and that direction's AES key is
 // PBKDF2-HMAC-SHA512(security_key, salt, 100000 rounds).
 const SALT_SIZE: usize = 16;
-const KEY_DERIVATION_ITERATIONS: u32 = 100_000;
+pub(crate) const KEY_DERIVATION_ITERATIONS: u32 = 100_000;
 
 pub fn derive_key(security_key: &str, salt: &[u8]) -> [u8; 32] {
     let mut key = [0u8; 32];
@@ -206,8 +207,9 @@ pub struct EncryptedStream {
     pub read_chain: [u8; 16],
 }
 
-/// Sets up encryption on a freshly connected MWB socket (message server and
-/// clipboard server alike), in either role: sends our cleartext salt+IV
+/// Sets up v0.102 encryption on a fresh connection (`Channel::open` picks
+/// this for a PC on that version, and the companion always uses it), in
+/// either role: sends our cleartext salt+IV
 /// header and the encrypted 16-byte priming block, then reads the peer's
 /// header and priming block. We always write before reading, so it works
 /// whichever order the peer does them in.
@@ -705,18 +707,6 @@ pub fn finalize_send_buf(buf: &mut [u8], magic_number: u32) {
         checksum = checksum.wrapping_add(b);
     }
     buf[1] = checksum;
-}
-
-/// Finalizes and encrypts `packages` into one buffer, so a whole clipboard
-/// transfer goes out in one write rather than thousands of 64-byte ones
-/// (a 900KB image is about 19,000 packages).
-pub fn encrypt_packages(cipher: &CbcState, chain: &mut [u8; 16], magic_number: u32, packages: Vec<[u8; PACKAGE_SIZE_EX]>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(packages.len() * PACKAGE_SIZE_EX);
-    for mut package in packages {
-        finalize_send_buf(&mut package, magic_number);
-        out.extend_from_slice(&cipher.encrypt(chain, &package));
-    }
-    out
 }
 
 /// SocketStuff.ProcessReceivedDataEx's validation: checks the magic/checksum

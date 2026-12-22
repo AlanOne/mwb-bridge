@@ -35,11 +35,15 @@ double-tapping Windows' own lock hotkey locks this machine too, and it runs
 as an auto-starting, auto-reconnecting systemd user service. See **Known
 bugs** below for current rough edges.
 
-**Needs PowerToys v0.102 or newer.** v0.102 changed how each connection is
-encrypted (a salt and IV sent at the start of each connection instead of
-fixed ones), and both daemons only speak the new scheme. With an older PowerToys the
-connection opens but nothing decrypts. See `daemon/PROTOCOL.md` for the
-details.
+**Needs PowerToys v0.102 or newer.** v0.102 and v0.103 each changed how
+connections are encrypted, and Windows PCs on different sides of either
+change can't connect to each other. The bridges speak both the v0.102 and
+the v0.103 version and pick the right one per connection, so several PCs
+don't have to update on the same day. With a PowerToys older than v0.102
+the connection opens but nothing decrypts. On v0.103, input from a real PC
+is live-tested on the Mac (2026-12-22), files and big clipboard content
+only against Microsoft's own stream class so far, and the Linux build is
+type-checked only. See `daemon/PROTOCOL.md` for the details.
 
 ## Known bugs
 
@@ -154,7 +158,7 @@ Mac a file drag that nothing on Windows takes over is cancelled instead.
 When the connection drops with a button held, Escape cancels any drag
 before the button is released. Both builds also ignore
 everything but the handshake until Windows has answered the handshake
-challenge, so a replayed or redirected connection can't inject input, and
+challenge (v0.103 proves the key while setting up the connection), so a replayed or redirected connection can't inject input, and
 the Linux build no longer logs every key and mouse packet to the journal.
 
 **The Mac stays reachable** (live-tested 2026-11-24):
@@ -789,7 +793,8 @@ Past that point, everything is automatic.
   works, setup on both platforms and the Linux gaps. `CLAUDE.md` just
   imports it.
 - `daemon/protocol/` — the shared, OS-agnostic crate: `mwb_protocol`
-  (crypto/framing/handshake primitives), `vk_keycode` (Windows VK → Linux
+  (crypto/framing/handshake primitives), `channel` (one encrypted
+  connection, in the version the PC speaks), `vk_keycode` (Windows VK → Linux
   evdev translation), `input_handling`, `drag_drop`, `companion` (the
   link to the Windows companion app), and `config` (reads
   `config.json`, writes `status.json`).

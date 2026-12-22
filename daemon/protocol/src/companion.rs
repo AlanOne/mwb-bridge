@@ -5,7 +5,8 @@
 // single dragged file and always saves it to a fixed folder.
 //
 // The bridge connects to the companion on `COMPANION_PORT`. Every
-// connection uses MWB's own v0.102 encryption with the same security key
+// connection uses MWB's v0.102 encryption (also when PowerToys itself is on
+// a later version) with the same security key
 // (`open_encrypted_stream`), then carries frames: a 16-byte header (type
 // u32, reserved u32, payload length u64, little-endian) and the payload,
 // zero-padded to a multiple of 16 bytes so the CBC stream stays block

@@ -1,4 +1,4 @@
-# PowerToys Mouse Without Borders wire protocol (v0.98.1, encryption v0.102+)
+# PowerToys Mouse Without Borders wire protocol (v0.98.1, encryption v0.102 and v0.103+)
 
 Reverse-engineered entirely from Microsoft's own MIT-licensed source
 (`microsoft/PowerToys`, module `MouseWithoutBorders`, tag `v0.98.1` — **not**
@@ -22,12 +22,70 @@ in this investigation — every mouse/keyboard/handshake packet lives on
 `"Tcp Server: AcceptConnectionAndSendClipboardData [::]:15100"` and
 `"TCP listening on port: 15101"` as two distinct log lines.
 
-## Encryption (PowerToys v0.102+)
+## Encryption (PowerToys v0.103+)
+
+Changed again in v0.103 (`AuthenticatedStream.cs`, PR #52944, read at
+`v0.103.3551`). A v0.102 peer and a v0.103 one can't talk: Windows reads
+v0.102's salt, finds no hello and resets the connection. Found live
+2026-12-22, the morning PowerToys updated. The security key stays the same.
+
+Setup, on both the message server and the clipboard server. Each side sends
+its hello without waiting for the other's:
+
+```
+hello      = "MWB" 0x01 || channel (0 messages, 1 clipboard)
+             || role (1 opened the TCP connection, 0 accepted it) || 32 random bytes
+transcript = the client's hello || the server's hello           // 76 bytes
+keys       = PBKDF2-HMAC-SHA512(security_key_utf8, transcript, iterations=100000, output_len=64)
+```
+
+The first 32 bytes of `keys` encrypt client to server, the last 32 server to
+client. After that, everything travels in AES-256-GCM records:
+
+```
+record = length (u16, big-endian, at most 16384) || ciphertext || 16-byte tag
+nonce  = 8 zero bytes || record number in that direction (u32, big-endian, from 0)
+AAD    = the 2 length bytes
+```
+
+- **Record 0 is empty** in each direction and proves the key. A side whose
+  peer's doesn't verify drops the connection. Windows gives the whole setup
+  10 seconds.
+- **A later empty record means "done sending".** Nothing may follow it.
+- Records aren't packages: a package may come in one record with others, or
+  split. Windows itself sends each package as one record.
+
+What changed on top of it:
+
+- **Message server:** each side sends exactly **one** `Handshake`, before
+  anything else, for its `Src` and `MachineName` only. There's no challenge
+  and no `HandshakeAck`: a `HandshakeAck`, or any further `Handshake`, ends
+  the connection. The packages after that are unchanged, magic number and
+  checksum included.
+- **Clipboard server:** after the two handshake packages, the side that
+  *receives* the data sends its empty record, and the sender waits for it.
+  Then come the 1024-byte header and exactly the announced number of bytes,
+  **without padding**, and the sender's empty record. Windows discards a
+  transfer without it. The side that accepted the connection always answers
+  with `Clipboard` (69): a `ClipboardPush` from it is refused.
+
+**Telling the versions apart.** Both send first, so `Channel::open` peeks at
+the peer's first 4 bytes before sending anything: `MWB\x01` is v0.103+,
+anything else is the random salt of v0.102. `daemon/protocol/src/channel.rs`
+covers both and the callers only see the differences listed above.
+
+The test vector in `channel.rs` was made by running Microsoft's own
+`AuthenticatedStream.cs`, which compiles unchanged outside PowerToys (it only
+needs an `Encryption.MyKey`), so it can also play Windows in a local test.
+
+## Encryption (PowerToys v0.102)
+
+Still used by a PC on v0.102 and, on any version, by the companion link.
 
 Changed in PowerToys v0.102 (`Encryption.cs`, PRs #48742 and #49600). The
 v0.98.1 scheme this bridge was first built against (fixed salt =
 UTF-16LE of `"18446744073709551615"`, fixed IV = its first 16 ASCII bytes,
-50,000 PBKDF2 rounds, no cleartext header) is **not** accepted by v0.102+:
+50,000 PBKDF2 rounds, no cleartext header) is **not** accepted by v0.102:
 a v0.98.1-style client connects, gets a reply, but nothing either side sends
 decrypts, and Windows drops the socket after ~30-60 s. Found live
 2026-11-04, right after a PowerToys update, with an unchanged security key.
@@ -188,7 +246,7 @@ Handshake=126  HandshakeAck=127
 Matrix=128  MatrixSwapFlag=2  MatrixTwoRowFlag=4   // OR'd with 128, not standalone values
 ```
 
-## Handshake sequence
+## Handshake sequence (v0.102; for v0.103+ see its encryption section)
 
 Symmetric — **both sides do this to each other independently**, right when
 the connection is established (as the very first thing `MainTCPRoutine`
@@ -492,8 +550,8 @@ ever handles a single `LastDragDropFile`, never a multi-file selection —
 this repo's own `parse_first_file_uri` matches that by only ever looking
 at the first line of a `text/uri-list`).
 
-**Clipboard-server handshake, in full**: same AES/priming-block scheme as
-the message server, on its own fresh connection with its own fresh
+**Clipboard-server handshake, in full** (v0.102; v0.103+ adds end markers,
+see its encryption section): same AES/priming-block scheme as the message server, on its own fresh connection with its own fresh
 IV/chain state. Then a 64-byte handshake package — but **this one has no
 checksum/magic-number scheme at all**, unlike the message server's
 Handshake/HandshakeAck. Confirmed the hard way: `finalize_send_buf`
@@ -658,7 +716,8 @@ after the drop, and the pushed file arrived. The macOS build answers it
 (`push_to_windows`); copy/paste and big images haven't been retried with it
 yet. The Windows receiver stops at
 the header's size, needing the 1..=32 bytes of zero padding real MWB
-always sends after the body (`push_padding_len`) or the socket closing.
+always sends after the body (`push_padding_len`) or the socket closing
+(v0.102; v0.103+ needs the end marker instead).
 
 ### File drag-and-drop (macOS build)
 

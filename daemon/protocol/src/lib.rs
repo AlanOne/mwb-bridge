@@ -1,3 +1,4 @@
+pub mod channel;
 pub mod config;
 pub mod input_handling;
 pub mod mwb_protocol;

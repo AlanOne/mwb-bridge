@@ -27,6 +27,7 @@ use flate2::read::DeflateDecoder;
 use image::ExtendedColorType;
 use image::codecs::png::PngEncoder;
 use image::ImageEncoder;
+use mwb_protocol::channel::{Channel, Purpose, Role};
 use mwb_protocol::config::Config;
 use mwb_protocol::mwb_protocol::*;
 
@@ -453,22 +454,18 @@ fn is_new_file_copy(current: &[PathBuf], last_seen: &[PathBuf], last_applied: &[
 /// working on the Mac.
 pub fn announce_big(
     stream: &mut TcpStream,
-    cipher: &CbcState,
-    write_chain: &mut [u8; 16],
+    channel: &mut Channel,
     magic_number: u32,
     src_id: u32,
     peer_machine_id: Option<u32>,
 ) -> std::io::Result<()> {
-    use std::io::Write;
     use rand::RngExt;
     let mut beat = build_clipboard_beat(rand::rng().random(), src_id);
-    finalize_send_buf(&mut beat, magic_number);
-    stream.write_all(&cipher.encrypt(write_chain, &beat))?;
+    channel.send_package(stream, magic_number, &mut beat)?;
 
     if let Some(des_id) = peer_machine_id {
         let mut switched = build_machine_switched(rand::rng().random(), src_id, des_id);
-        finalize_send_buf(&mut switched, magic_number);
-        stream.write_all(&cipher.encrypt(write_chain, &switched))?;
+        channel.send_package(stream, magic_number, &mut switched)?;
     } else {
         eprintln!("(clipboard: haven't learned the peer's machine ID yet, skipping MachineSwitched — beat sent alone, may not trigger a real pull)");
     }
@@ -515,15 +512,14 @@ fn connect_clipboard(addr: SocketAddr) -> std::io::Result<TcpStream> {
 /// for its body.
 struct Pull {
     stream: TcpStream,
-    cipher: CbcState,
-    read_chain: [u8; 16],
+    channel: Channel,
     size: usize,
     name: String,
 }
 
 impl Pull {
     fn read_body_into(&mut self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        read_pulled_body(&mut self.stream, &self.cipher, &mut self.read_chain, self.size, out)
+        self.channel.receive_body(&mut self.stream, self.size, out)
     }
 }
 
@@ -534,27 +530,19 @@ impl Pull {
 /// `post_action` tells Windows why we're asking (`POST_ACTION_*`). `None`
 /// when Windows sends no real payload (its errors come as a size-0 header).
 fn open_pull(cfg: &Config, peer_addr: Option<SocketAddr>, post_action: u32) -> std::io::Result<Option<Pull>> {
-    use std::io::Write;
     let mut stream = connect_to_windows_clipboard_port(cfg, peer_addr)?;
-
-    let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(&mut stream, &cfg.security_key)?;
+    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Client, Purpose::Clipboard)?;
 
     // Pulling/receiving, so our handshake type is Clipboard (not
     // ClipboardPush — that's Windows' side, since it's about to push the
     // actual bytes). No finalize_send_buf here — this handshake has no
     // checksum/magic-number scheme, unlike the message server's.
     let hs = build_clipboard_handshake_with_action(PACKAGE_TYPE_CLIPBOARD, post_action, cfg.machine_id, &cfg.machine_name);
-    stream.write_all(&cipher.encrypt(&mut write_chain, &hs))?;
+    channel.clipboard_handshake(&mut stream, &hs, false)?;
 
-    let mut peer_hs_ct = [0u8; PACKAGE_SIZE_EX];
-    stream.read_exact(&mut peer_hs_ct)?;
-    let _peer_hs = cipher.decrypt(&mut read_chain, &peer_hs_ct);
-
-    let mut header_ct = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
-    stream.read_exact(&mut header_ct)?;
-    let header_pt = cipher.decrypt(&mut read_chain, &header_ct);
-    let header_arr: [u8; CLIPBOARD_FILE_HEADER_SIZE] = header_pt.try_into().unwrap();
-    let Some((size, name)) = parse_file_header(&header_arr) else {
+    let mut header = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
+    channel.receive(&mut stream, &mut header)?;
+    let Some((size, name)) = parse_file_header(&header) else {
         eprintln!("[pull] Couldn't parse the file header, aborting.");
         return Ok(None);
     };
@@ -562,7 +550,7 @@ fn open_pull(cfg: &Config, peer_addr: Option<SocketAddr>, post_action: u32) -> s
         eprintln!("[pull] Rejected: size={size} name={name:?} (likely a sender-side error, not a real payload).");
         return Ok(None);
     }
-    Ok(Some(Pull { stream, cipher, read_chain, size, name }))
+    Ok(Some(Pull { stream, channel, size, name }))
 }
 
 /// Pulls whatever Windows announced for copy and paste and puts it on the
@@ -701,7 +689,7 @@ pub(crate) fn safe_file_name(windows_path: &str) -> String {
 /// server connection whose handshake is done.
 /// With `current` set, it stops (an error, the connection then dropped)
 /// once the clipboard moves past that generation.
-fn send_item(out: &mut impl std::io::Write, cipher: &CbcState, chain: &mut [u8; 16], (path, name): &Item, current: Option<u64>) -> std::io::Result<()> {
+fn send_item(out: &mut impl std::io::Write, channel: &mut Channel, (path, name): &Item, current: Option<u64>) -> std::io::Result<()> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len() as usize;
     // Not even the header for content that's already stale.
@@ -709,8 +697,8 @@ fn send_item(out: &mut impl std::io::Write, cipher: &CbcState, chain: &mut [u8; 
         return Err(superseded_error());
     }
     let header = build_file_header(size, name);
-    out.write_all(&cipher.encrypt(chain, &header))?;
-    write_padded_body(out, cipher, chain, &mut std::io::BufReader::new(&mut file), size)?;
+    channel.send(out, &header)?;
+    channel.send_body(out, &mut std::io::BufReader::new(&mut file), size)?;
     println!("[big-send] Sent {name:?} ({size} bytes) to Windows.");
     Ok(())
 }
@@ -719,25 +707,23 @@ fn send_item(out: &mut impl std::io::Write, cipher: &CbcState, chain: &mut [u8; 
 /// our clipboard-server listener (port 15100) to pull it — mirrors the
 /// Linux build's `serve_file_to_peer`.
 fn serve_pending(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option<Outbound>>>) -> std::io::Result<()> {
-    use std::io::Write;
-    let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(&mut stream, &cfg.security_key)?;
+    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Server, Purpose::Clipboard)?;
 
-    let hs = build_clipboard_handshake(PACKAGE_TYPE_CLIPBOARD_PUSH, cfg.machine_id, &cfg.machine_name);
-    stream.write_all(&cipher.encrypt(&mut write_chain, &hs))?;
-
-    let mut peer_hs_ct = [0u8; PACKAGE_SIZE_EX];
-    stream.read_exact(&mut peer_hs_ct)?;
-    let _peer_hs = cipher.decrypt(&mut read_chain, &peer_hs_ct);
+    // Answering a pull, v0.103+ only takes a Clipboard, as real MWB answers
+    // on every version. v0.102 got ClipboardPush from here all along.
+    let answer = if channel.peer_is_proven() { PACKAGE_TYPE_CLIPBOARD } else { PACKAGE_TYPE_CLIPBOARD_PUSH };
+    let hs = build_clipboard_handshake(answer, cfg.machine_id, &cfg.machine_name);
+    channel.clipboard_handshake(&mut stream, &hs, true)?;
 
     // A pull carries one file, so only the first of several. In practice
     // Windows never pulls (see push_to_windows), this is for completeness.
     let first = pending.lock().unwrap().as_ref().and_then(|o| outbound_items(o).into_iter().next());
     let Some(item) = first else {
         let header = build_file_header(0, "Nothing currently available");
-        stream.write_all(&cipher.encrypt(&mut write_chain, &header))?;
+        channel.send(&mut stream, &header)?;
         return Ok(());
     };
-    send_item(&mut stream, &cipher, &mut write_chain, &item, None)
+    send_item(&mut stream, &mut channel, &item, None)
 }
 
 /// Answers Windows' ClipboardAsk: connects to *its* clipboard-server port
@@ -870,18 +856,13 @@ fn push_items(cfg: &Config, addr: SocketAddr, post_action: u32, items: &[Item], 
 }
 
 fn push_item(cfg: &Config, addr: SocketAddr, post_action: u32, item: &Item, current: Option<u64>) -> std::io::Result<()> {
-    use std::io::Write;
     let mut stream = connect_clipboard(addr)?;
-    let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(&mut stream, &cfg.security_key)?;
+    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Client, Purpose::Clipboard)?;
 
     let hs = build_clipboard_handshake_with_action(PACKAGE_TYPE_CLIPBOARD_PUSH, post_action, cfg.machine_id, &cfg.machine_name);
-    stream.write_all(&cipher.encrypt(&mut write_chain, &hs))?;
+    channel.clipboard_handshake(&mut stream, &hs, true)?;
 
-    let mut peer_hs_ct = [0u8; PACKAGE_SIZE_EX];
-    stream.read_exact(&mut peer_hs_ct)?;
-    let _peer_hs = cipher.decrypt(&mut read_chain, &peer_hs_ct);
-
-    let sent = send_item(&mut WhileCurrent { inner: &mut stream, generation: current }, &cipher, &mut write_chain, item, current);
+    let sent = send_item(&mut WhileCurrent { inner: &mut stream, generation: current }, &mut channel, item, current);
     // Superseded while (or just after) sending: reset rather than close, so
     // Windows doesn't apply it, or toast about a short one.
     if superseded(current) {
@@ -946,31 +927,26 @@ pub fn peer_machine_id(shared: &ClipboardShared) -> Option<u32> {
 #[cfg(test)]
 mod push_tests {
     use super::*;
-    use std::io::Write;
 
     /// Plays Windows' side of pushed transfers (Clipboard.cs's receive
-    /// path) for `count` connections: handshake, header, body, then keeps
-    /// reading until the sender closes its side, as Windows does, and only
+    /// path) for `count` connections, on v0.103+ (`records`) or v0.102:
+    /// handshake, header, body, then keeps reading until the sender closes its side, as Windows does, and only
     /// then closes. Returns each file's name and bytes.
-    fn fake_windows(listener: TcpListener, key: String, count: usize) -> std::thread::JoinHandle<Vec<(String, Vec<u8>, u32)>> {
+    fn fake_windows(listener: TcpListener, key: String, count: usize, records: bool) -> std::thread::JoinHandle<Vec<(String, Vec<u8>, u32)>> {
         std::thread::spawn(move || {
             let mut received = Vec::new();
             for _ in 0..count {
                 let (mut s, _) = listener.accept().unwrap();
-                let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(&mut s, &key).unwrap();
-                let hs = build_clipboard_handshake(PACKAGE_TYPE_CLIPBOARD_PUSH, 7, "windows");
-                s.write_all(&cipher.encrypt(&mut write_chain, &hs)).unwrap();
-                let mut peer_hs = [0u8; PACKAGE_SIZE_EX];
-                s.read_exact(&mut peer_hs).unwrap();
-                let peer_hs = cipher.decrypt(&mut read_chain, &peer_hs);
+                let mut channel = Channel::open_as_windows(&mut s, &key, Role::Server, Purpose::Clipboard, records).unwrap();
+                let hs = build_clipboard_handshake(PACKAGE_TYPE_CLIPBOARD, 7, "windows");
+                let peer_hs = channel.clipboard_handshake(&mut s, &hs, false).unwrap();
                 assert_eq!(peer_hs[0], PACKAGE_TYPE_CLIPBOARD_PUSH);
                 let post_action = unpack_u32_le(&peer_hs, 16);
                 let mut header = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
-                s.read_exact(&mut header).unwrap();
-                let header: [u8; CLIPBOARD_FILE_HEADER_SIZE] = cipher.decrypt(&mut read_chain, &header).try_into().unwrap();
+                channel.receive(&mut s, &mut header).unwrap();
                 let (size, name) = parse_file_header(&header).unwrap();
                 let mut body = Vec::new();
-                read_pulled_body(&mut s, &cipher, &mut read_chain, size, &mut body).unwrap();
+                channel.receive_body(&mut s, size, &mut body).unwrap();
                 // Windows reads on past the size until the sender closes.
                 let mut rest = Vec::new();
                 s.read_to_end(&mut rest).unwrap();
@@ -990,22 +966,24 @@ mod push_tests {
         std::fs::write(&a, b"first file").unwrap();
         std::fs::write(&b, vec![7u8; 64]).unwrap(); // a multiple of 32: needs the full padding tail
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let key = "SharedKey0123456".to_string();
-        let windows = fake_windows(listener, key.clone(), 2);
+        for records in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key = "SharedKey0123456".to_string();
+            let windows = fake_windows(listener, key.clone(), 2, records);
 
-        let cfg: Config = serde_json::from_value(serde_json::json!({
-            "security_key": key, "windows_ip": "unused", "machine_name": "mac", "machine_id": 3,
-        }))
-        .unwrap();
-        push_items(&cfg, addr, POST_ACTION_DESKTOP, &outbound_items(&Outbound::Files(vec![a, b])), None);
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "security_key": key, "windows_ip": "unused", "machine_name": "mac", "machine_id": 3,
+            }))
+            .unwrap();
+            push_items(&cfg, addr, POST_ACTION_DESKTOP, &outbound_items(&Outbound::Files(vec![a.clone(), b.clone()])), None);
 
-        let received = windows.join().unwrap();
-        assert_eq!(received, vec![
-            ("/image001.txt".to_string(), b"first file".to_vec(), POST_ACTION_DESKTOP),
-            ("/two.bin".to_string(), vec![7u8; 64], POST_ACTION_DESKTOP),
-        ]);
+            let received = windows.join().unwrap();
+            assert_eq!(received, vec![
+                ("/image001.txt".to_string(), b"first file".to_vec(), POST_ACTION_DESKTOP),
+                ("/two.bin".to_string(), vec![7u8; 64], POST_ACTION_DESKTOP),
+            ]);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

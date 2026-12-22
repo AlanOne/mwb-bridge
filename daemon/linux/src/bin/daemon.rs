@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use flate2::read::DeflateDecoder;
 use mwb_omarchy_bridge::wayland_input::WaylandInput;
+use mwb_protocol::channel::{Channel, Purpose, Role};
 use mwb_protocol::config::{self, Config};
 use mwb_protocol::mwb_protocol::*;
 use mwb_protocol::vk_keycode::vk_to_evdev;
@@ -557,15 +558,13 @@ fn run_clipboard_watcher(clip_tx: Sender<ClipboardEvent>, shared: ClipboardShare
 /// unlikely regardless of how many times this daemon restarts.
 fn announce_big_path(
     stream: &mut TcpStream,
-    cipher: &CbcState,
-    write_chain: &mut [u8; 16],
+    channel: &mut Channel,
     magic_number: u32,
     src_id: u32,
     peer_machine_id: Option<u32>,
 ) -> std::io::Result<()> {
     let mut beat = build_clipboard_beat(rand::rng().random(), src_id);
-    finalize_send_buf(&mut beat, magic_number);
-    stream.write_all(&cipher.encrypt(write_chain, &beat))?;
+    channel.send_package(stream, magic_number, &mut beat)?;
 
     if let Some(des_id) = peer_machine_id {
         // Mirror the exact real sequence captured live from Windows'
@@ -573,14 +572,25 @@ fn announce_big_path(
         // MachineSwitched, both addressed to the newly-active machine —
         // not just the isolated MachineSwitched case-block in source.
         let mut hide = build_hide_mouse(rand::rng().random(), src_id, des_id);
-        finalize_send_buf(&mut hide, magic_number);
-        stream.write_all(&cipher.encrypt(write_chain, &hide))?;
+        channel.send_package(stream, magic_number, &mut hide)?;
 
         let mut switched = build_machine_switched(rand::rng().random(), src_id, des_id);
-        finalize_send_buf(&mut switched, magic_number);
-        stream.write_all(&cipher.encrypt(write_chain, &switched))?;
+        channel.send_package(stream, magic_number, &mut switched)?;
     } else {
         eprintln!("(clipboard: haven't learned the peer's machine ID yet, skipping MachineSwitched — beat sent alone, may not trigger a real pull)");
+    }
+    Ok(())
+}
+
+/// Announces this machine, once per connection (see Config::self_register).
+fn announce_self(stream: &mut TcpStream, channel: &mut Channel, magic_number: u32, cfg: &Config, next_id: &mut u32) -> std::io::Result<()> {
+    match build_heartbeat(*next_id, cfg.machine_id, &cfg.machine_name) {
+        Ok(mut hb) => {
+            *next_id = next_id.wrapping_add(1);
+            channel.send_package(stream, magic_number, &mut hb)?;
+            println!("[client] Announced this machine to Windows (self_register is on).");
+        }
+        Err(why) => println!("[client] Not announcing this machine to Windows: {why}."),
     }
     Ok(())
 }
@@ -614,20 +624,21 @@ fn run_session(
         eprintln!("[{role}] Couldn't turn on TCP keepalive: {e}");
     }
     let magic_number = get_24bit_hash(&cfg.security_key);
-    let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(&mut stream, &cfg.security_key)?;
+    let side = if role == "client" { Role::Client } else { Role::Server };
+    let mut channel = Channel::open(&mut stream, &cfg.security_key, side, Purpose::Messages)?;
 
     let our_machine1_4: [u32; 4] = {
         let mut r = rand::rng();
         [r.random(), r.random(), r.random(), r.random()]
     };
     let mut handshake = build_handshake(1, cfg.machine_id, our_machine1_4, &cfg.machine_name);
-    finalize_send_buf(&mut handshake, magic_number);
-    for _ in 0..10 {
-        let ct = cipher.encrypt(&mut write_chain, &handshake);
-        stream.write_all(&ct)?;
+    // v0.103+ takes exactly one, and drops the connection on another.
+    let handshakes = if channel.peer_is_proven() { 1 } else { 10 };
+    for _ in 0..handshakes {
+        channel.send_package(&mut stream, magic_number, &mut handshake)?;
     }
     let our_flipped: [u32; 4] = our_machine1_4.map(|v| !v);
-    println!("[{role}] Handshake sent, entering receive loop.");
+    println!("[{role}] Handshake sent ({} protocol), entering receive loop.", channel.version_name());
 
     // Repeat-key dedup (Windows forwards its own OS-level auto-repeat
     // keydowns for a held key; only the actual press/release transition
@@ -658,26 +669,26 @@ fn run_session(
             match latest {
                 Some(ClipboardEvent::Text(text)) => {
                     let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &text);
-                    stream.write_all(&encrypt_packages(&cipher, &mut write_chain, magic_number, packages))?;
+                    channel.send_packages(&mut stream, magic_number, packages)?;
                     println!("[{role}] Sent clipboard text ({} chars) to peer.", text.chars().count());
                 }
                 Some(ClipboardEvent::Image(png_bytes)) => {
                     let len = png_bytes.len();
                     let packages = build_clipboard_image_packages(&mut next_clip_id, cfg.machine_id, &png_bytes);
-                    stream.write_all(&encrypt_packages(&cipher, &mut write_chain, magic_number, packages))?;
+                    channel.send_packages(&mut stream, magic_number, packages)?;
                     println!("[{role}] Sent clipboard image ({len} bytes) to peer.");
                 }
                 Some(ClipboardEvent::File(path)) => {
                     let name = path.display();
                     *shared.pending_outbound.lock().unwrap() = Some(PendingOutbound::File(path.clone()));
-                    announce_big_path(&mut stream, &cipher, &mut write_chain, magic_number, cfg.machine_id, *shared.peer_machine_id.lock().unwrap())?;
+                    announce_big_path(&mut stream, &mut channel, magic_number, cfg.machine_id, *shared.peer_machine_id.lock().unwrap())?;
                     println!(
                         "[{role}] Announced file {name} to peer (served if/when it connects to pull it)."
                     );
                 }
                 Some(ClipboardEvent::BigImage(path)) => {
                     *shared.pending_outbound.lock().unwrap() = Some(PendingOutbound::Image(path));
-                    announce_big_path(&mut stream, &cipher, &mut write_chain, magic_number, cfg.machine_id, *shared.peer_machine_id.lock().unwrap())?;
+                    announce_big_path(&mut stream, &mut channel, magic_number, cfg.machine_id, *shared.peer_machine_id.lock().unwrap())?;
                     println!(
                         "[{role}] Announced a big clipboard image to peer (served if/when it connects to pull it)."
                     );
@@ -692,27 +703,22 @@ fn run_session(
         // peer is caught by TCP keepalive (set above), which makes the
         // socket readable with an error, or else by nothing arriving for
         // SOCKET_TIMEOUT.
-        if !mwb_protocol::net::wait_for_package(&stream, Duration::from_millis(50), &mut last_data, SOCKET_TIMEOUT)? {
+        if !channel.has_unread() && !mwb_protocol::net::wait_for_package(&stream, Duration::from_millis(50), &mut last_data, SOCKET_TIMEOUT)? {
             continue;
         }
-        let mut ct = [0u8; PACKAGE_SIZE];
-        stream.read_exact(&mut ct)?;
-        let mut pt = cipher.decrypt(&mut read_chain, &ct);
-        let package_type = pt[0];
-        let valid = validate_and_clean_recv_buf(&mut pt, magic_number);
-
-        let mut full = pt.clone();
+        let mut full = vec![0u8; PACKAGE_SIZE];
+        channel.receive(&mut stream, &mut full)?;
+        let package_type = full[0];
+        let valid = validate_and_clean_recv_buf(&mut full, magic_number);
         if is_big_package(package_type) {
-            let mut ct2 = [0u8; PACKAGE_SIZE];
-            stream.read_exact(&mut ct2)?;
-            let pt2 = cipher.decrypt(&mut read_chain, &ct2);
-            full.extend_from_slice(&pt2);
+            full.resize(PACKAGE_SIZE_EX, 0);
+            channel.receive(&mut stream, &mut full[PACKAGE_SIZE..])?;
         }
         if !valid {
             continue;
         }
         // Nothing but the handshake counts until the peer has answered our
-        // challenge: a replayed or redirected stream must not inject input.
+        // challenge (or, on v0.103+, said who it is): a replayed or redirected stream must not inject input.
         if !authenticated && !matches!(package_type, PACKAGE_TYPE_HANDSHAKE | PACKAGE_TYPE_HANDSHAKE_ACK) {
             if !ignored_before_handshake {
                 println!("[{role}] Ignoring packages until the peer answers the handshake challenge.");
@@ -726,12 +732,23 @@ fn run_session(
         }
 
         match package_type {
+            // On v0.103+ this only says who the peer is: it has already
+            // proven the key, and an ack would end the connection.
+            PACKAGE_TYPE_HANDSHAKE if channel.peer_is_proven() => {
+                println!("[{role}] The peer identified itself.");
+                if !authenticated && cfg.self_register && role == "client" {
+                    announce_self(&mut stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
+                }
+                authenticated = true;
+                if role == "client" {
+                    let peer = String::from_utf8_lossy(&full[32..64]).trim_end().to_string();
+                    config::write_status(true, &peer, "Connected");
+                }
+            }
             PACKAGE_TYPE_HANDSHAKE => {
                 println!("[{role}] Replying to peer's Handshake with HandshakeAck.");
                 let mut ack = build_handshake_ack(&full, cfg.machine_id, &cfg.machine_name);
-                finalize_send_buf(&mut ack, magic_number);
-                let ct = cipher.encrypt(&mut write_chain, &ack);
-                stream.write_all(&ct)?;
+                channel.send_package(&mut stream, magic_number, &mut ack)?;
             }
             PACKAGE_TYPE_HANDSHAKE_ACK => {
                 let m1 = unpack_u32_le(&full, 16);
@@ -739,18 +756,8 @@ fn run_session(
                 let m3 = unpack_u32_le(&full, 24);
                 let m4 = unpack_u32_le(&full, 28);
                 let matched = m1 == our_flipped[0] && m2 == our_flipped[1] && m3 == our_flipped[2] && m4 == our_flipped[3];
-                // Announce this machine once per connection, if asked to
-                // (see Config::self_register).
                 if matched && !authenticated && cfg.self_register && role == "client" {
-                    match build_heartbeat(next_clip_id, cfg.machine_id, &cfg.machine_name) {
-                        Ok(mut hb) => {
-                            next_clip_id = next_clip_id.wrapping_add(1);
-                            finalize_send_buf(&mut hb, magic_number);
-                            stream.write_all(&cipher.encrypt(&mut write_chain, &hb))?;
-                            println!("[{role}] Announced this machine to Windows (self_register is on).");
-                        }
-                        Err(why) => println!("[{role}] Not announcing this machine to Windows: {why}."),
-                    }
+                    announce_self(&mut stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
                 }
                 authenticated |= matched;
                 println!("[{role}] HandshakeAck received, challenge match: {matched}");
@@ -772,7 +779,7 @@ fn run_session(
                 if flags == mwb_protocol::input_handling::WM_MOUSEMOVE
                     && mwb_protocol::net::is_absolute_move(&full)
                     && !MouseState::near_edge(x, y)
-                    && mwb_protocol::net::next_is_absolute_move(&stream, &cipher, &read_chain, magic_number)
+                    && channel.next_is_absolute_move(&stream, magic_number)
                 {
                     mouse_state.note_skipped();
                     continue;
@@ -784,8 +791,7 @@ fn run_session(
                         let windows_id = unpack_u32_le(&full, 8);
                         let mut pkg = build_next_machine(next_clip_id, cfg.machine_id, windows_id, back.x, back.y, back.to.unwrap_or(windows_id));
                         next_clip_id = next_clip_id.wrapping_add(1);
-                        finalize_send_buf(&mut pkg, magic_number);
-                        stream.write_all(&cipher.encrypt(&mut write_chain, &pkg))?;
+                        channel.send_package(&mut stream, magic_number, &mut pkg)?;
                     }
                 }
             }
@@ -901,7 +907,7 @@ fn pull_file_from_windows(cfg: &Config, peer_addr: Option<std::net::SocketAddr>,
     };
     set_socket_timeouts(&stream);
 
-    let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(&mut stream, &cfg.security_key)?;
+    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Client, Purpose::Clipboard)?;
     println!("[file-pull] Primed.");
 
     // We're pulling/receiving on this connection, so our handshake type is
@@ -917,20 +923,13 @@ fn pull_file_from_windows(cfg: &Config, peer_addr: Option<std::net::SocketAddr>,
     // Windows' "Clipboard connection rejected: Unknown" toast. Send the
     // raw handshake bytes unmodified.
     let hs = build_clipboard_handshake(PACKAGE_TYPE_CLIPBOARD, cfg.machine_id, &cfg.machine_name);
-    stream.write_all(&cipher.encrypt(&mut write_chain, &hs))?;
-    println!("[file-pull] Sent our handshake, waiting for peer's...");
-
-    let mut peer_hs_ct = [0u8; PACKAGE_SIZE_EX];
-    stream.read_exact(&mut peer_hs_ct)?;
-    let peer_hs = cipher.decrypt(&mut read_chain, &peer_hs_ct);
+    let peer_hs = channel.clipboard_handshake(&mut stream, &hs, false)?;
     println!("[file-pull] Peer handshake: type={} src={} name={:?}", peer_hs[0], unpack_u32_le(&peer_hs, 8), String::from_utf8_lossy(&peer_hs[32..64]).trim_end());
 
-    let mut header_ct = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
-    stream.read_exact(&mut header_ct)?;
+    let mut header = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
+    channel.receive(&mut stream, &mut header)?;
     println!("[file-pull] Read 1024-byte header.");
-    let header_pt = cipher.decrypt(&mut read_chain, &header_ct);
-    let header_arr: [u8; CLIPBOARD_FILE_HEADER_SIZE] = header_pt.try_into().unwrap();
-    let Some((size, name)) = parse_file_header(&header_arr) else {
+    let Some((size, name)) = parse_file_header(&header) else {
         eprintln!("[file-pull] Couldn't parse the file header, aborting.");
         return Ok(());
     };
@@ -944,7 +943,7 @@ fn pull_file_from_windows(cfg: &Config, peer_addr: Option<std::net::SocketAddr>,
 
     if name == BIG_PATH_IMAGE_NAME || name == BIG_PATH_TEXT_NAME {
         let mut body = Vec::with_capacity(size);
-        read_pulled_body(&mut stream, &cipher, &mut read_chain, size, &mut body)?;
+        channel.receive_body(&mut stream, size, &mut body)?;
         if name == BIG_PATH_IMAGE_NAME {
             apply_incoming_clipboard_image(&body, &shared.last_applied_image);
             println!("[file-pull] Received a big clipboard image ({size} bytes) from Windows.");
@@ -962,7 +961,7 @@ fn pull_file_from_windows(cfg: &Config, peer_addr: Option<std::net::SocketAddr>,
     let dest = dir.join(safe_name);
     let written = std::fs::File::create(&dest).and_then(|file| {
         let mut out = std::io::BufWriter::new(file);
-        read_pulled_body(&mut stream, &cipher, &mut read_chain, size, &mut out)?;
+        channel.receive_body(&mut stream, size, &mut out)?;
         out.into_inner().map_err(|e| e.into_error())?.sync_all()
     });
     if let Err(e) = written {
@@ -983,23 +982,21 @@ fn pull_file_from_windows(cfg: &Config, peer_addr: Option<std::net::SocketAddr>,
 /// (see PROTOCOL.md): its own auto-pull is gated on a "machine switched"
 /// event this bridge's topology doesn't have an equivalent of.
 fn serve_file_to_peer(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option<PendingOutbound>>>) -> std::io::Result<()> {
-    let EncryptedStream { cipher, mut write_chain, mut read_chain } = open_encrypted_stream(&mut stream, &cfg.security_key)?;
+    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Server, Purpose::Clipboard)?;
 
     // We're about to push the actual bytes, so our handshake type is
-    // ClipboardPush. No finalize_send_buf here — see the comment in
+    // ClipboardPush, except that v0.103+ only takes a Clipboard as the answer
+    // to a pull. No finalize_send_buf here — see the comment in
     // pull_file_from_windows on why this handshake has no checksum scheme.
-    let hs = build_clipboard_handshake(PACKAGE_TYPE_CLIPBOARD_PUSH, cfg.machine_id, &cfg.machine_name);
-    stream.write_all(&cipher.encrypt(&mut write_chain, &hs))?;
-
-    let mut peer_hs_ct = [0u8; PACKAGE_SIZE_EX];
-    stream.read_exact(&mut peer_hs_ct)?;
-    let _peer_hs = cipher.decrypt(&mut read_chain, &peer_hs_ct);
+    let answer = if channel.peer_is_proven() { PACKAGE_TYPE_CLIPBOARD } else { PACKAGE_TYPE_CLIPBOARD_PUSH };
+    let hs = build_clipboard_handshake(answer, cfg.machine_id, &cfg.machine_name);
+    channel.clipboard_handshake(&mut stream, &hs, true)?;
 
     let current = pending.lock().unwrap().clone();
     let Some(outbound) = current else {
         println!("[file-serve] Peer connected but nothing is currently pending — sending an empty/error header.");
         let header = build_file_header(0, "Nothing currently available");
-        stream.write_all(&cipher.encrypt(&mut write_chain, &header))?;
+        channel.send(&mut stream, &header)?;
         return Ok(());
     };
 
@@ -1016,8 +1013,8 @@ fn serve_file_to_peer(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<O
     let mut file = std::fs::File::open(&path)?;
     let size = file.metadata()?.len() as usize;
     let header = build_file_header(size, &name);
-    stream.write_all(&cipher.encrypt(&mut write_chain, &header))?;
-    write_padded_body(&mut stream, &cipher, &mut write_chain, &mut std::io::BufReader::new(&mut file), size)?;
+    channel.send(&mut stream, &header)?;
+    channel.send_body(&mut stream, &mut std::io::BufReader::new(&mut file), size)?;
     println!("[file-serve] Sent {name:?} ({size} bytes) to peer.");
     Ok(())
 }
