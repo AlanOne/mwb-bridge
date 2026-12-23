@@ -1423,6 +1423,7 @@ dependencies = [
 name = "mwb_omarchy_bridge"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "memfd",
  "mwb_protocol",
  "rand",

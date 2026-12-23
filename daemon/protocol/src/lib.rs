@@ -9,3 +9,6 @@ pub mod net;
 pub mod clipboard_sync;
 pub mod file_uri;
 pub mod rich_text;
+pub mod big_path;
+pub mod companion_files;
+pub mod reconnect;

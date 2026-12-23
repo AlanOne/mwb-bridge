@@ -48,6 +48,8 @@ turns MWB's Mouse/Keyboard packages into local input.
 - `daemon/protocol/` (`mwb_protocol`): everything OS-agnostic. Crypto
   (`channel.rs` speaks v0.102 and v0.103+, whichever the PC does),
   framing, handshake, clipboard chunking, file-transfer framing,
+  files and big clipboard content (`big_path.rs`, and `companion_files.rs`
+  for the Windows companion), reconnecting (`reconnect.rs`),
   Mouse/Keyboard decoding (`input_handling.rs`), Windows VK to evdev
   translation (`vk_keycode.rs`), drag-and-drop packages (`drag_drop.rs`),
   text with formatting (`rich_text.rs`) and
@@ -55,8 +57,9 @@ turns MWB's Mouse/Keyboard packages into local input.
   unchanged.
 - `daemon/linux/` (`mwb_omarchy_bridge`, binary `daemon`): injects input
   through Hyprland's wlroots protocols (`zwlr_virtual_pointer_v1`,
-  `zwp_virtual_keyboard_v1`) in `wayland_input.rs`, and syncs the clipboard
-  with `wl-copy`/`wl-paste`. Runs as the systemd user service
+  `zwp_virtual_keyboard_v1`) in `wayland_input.rs`, syncs the clipboard
+  with `wl-copy`/`wl-paste` (`clipboard.rs`) and copies files through the
+  Windows companion (`companion.rs`). Runs as the systemd user service
   `mwb-omarchy-bridge.service`, managed by the Omarchy bar-widget plugin at
   the repo root (`manifest.json`, `BarWidget.qml`).
 - `daemon/macos/` (`mwb_mac_bridge`): injects input with Core Graphics
@@ -66,7 +69,9 @@ turns MWB's Mouse/Keyboard packages into local input.
 `windows/companion/` is an optional C# (.NET 8, WinForms) tray app for the
 Windows PC that takes over file drag-and-drop from PowerToys (whose
 "Transfer file" must then be off): multi-file drags both ways, and drops
-into any Windows app. The bridge connects to it on port 15102 with MWB's
+into any Windows app. File copies go through it from both the Mac and
+Linux: the Mac has the one "control" connection, Linux connects with the
+"copies" role, next to it. The bridge connects to it on port 15102 with MWB's
 v0.102 encryption (whatever PowerToys itself is on); `daemon/protocol/src/companion.rs` and
 `windows/companion/Protocol.cs` are the two ends of that protocol and must
 stay in step. Build it on the Mac with the .NET 8 SDK (`~/.dotnet/dotnet
@@ -151,7 +156,7 @@ Files and commands:
 Files and commands:
 
 - Config: `~/Library/Application Support/mwb-mac-bridge/config.json`
-  (same fields as Linux, plus `other_windows_pcs`, `windows_keys`,
+  (same fields as Linux, `other_windows_pcs` included, plus `windows_keys`,
   `terminal_apps`, `windows_keys_off_apps` and `clipboard_sync`; `xkb_*` are
   ignored).
   Status: `status.json` in the same folder.
@@ -178,47 +183,42 @@ From `daemon/`:
 - `~/.dotnet/dotnet run` in `windows/companion-tests/` checks the Windows
   companion's protocol code (it runs on the Mac too).
 - `cargo check -p mwb_omarchy_bridge --target x86_64-unknown-linux-gnu`
-  type-checks the Linux build from a Mac. It can't be run there, so Linux
-  changes made on a Mac are "type-checked only" until tried on the Omarchy
-  machine.
+  type-checks the Linux build from a Mac.
+- `daemon/linux/live-test/run.sh` runs the Linux build in Docker, on a Mac
+  too: its unit tests, and the real daemon on a headless sway desktop
+  against a stand-in for the Windows PC and its companion
+  (`linux/tests/live.rs`), on v0.103 and v0.102 encryption. `run.sh live`
+  skips the unit tests. Extend it with every Linux change. It isn't
+  Hyprland or a real PC, so say "tested in a container" for what it covers
+  and "type-checked only" for the rest until tried on the Omarchy machine.
 
 ## Linux gaps compared with macOS
 
 Most work since early November 2026 went into the macOS build. On Linux:
 
-- **The v0.102 and v0.103 encryption are untested.** The Linux daemon was
-  only type-checked after those changes and has never connected to a v0.102+
-  PowerToys. Test this first.
-- **`ClipboardAsk` isn't answered.** Linux drops type 78, which is most
-  likely why copying files and big images from Linux to Windows doesn't work
-  (README **Known bugs**). Port the Mac's `push_to_windows`.
-- **Only one Windows PC.** Linux connects to `windows_ip` only and ignores
-  `other_windows_pcs`. The Mac loops over `Config::per_windows_pc()` and
-  moves on to the next PC when a handshake fails.
+- **Nothing since early November 2026 has run against a real PC.** The
+  v0.102 and v0.103 encryption, answering `ClipboardAsk`, several Windows
+  PCs, file copies through the companion and handing control back when the
+  service stops are only tested in a container against a stand-in
+  (2026-12-23). Try them on the Omarchy machine first.
 - **No drag-and-drop** in either direction. On Wayland this needs a real
   drag source under the cursor, which is the hardest item here.
 - **Plain text only.** The Mac syncs HTML and RTF next to the text both
   ways (`rich_text.rs`, shared). Linux sends and applies just the text,
   since `wl-copy` offers one type at a time.
-- **No big-image downscaling** for Linux to Windows (the Mac shrinks images
-  over 1 MB to fit the small path). Answering `ClipboardAsk` may make this
-  unnecessary.
-- **Weaker diagnostics:** no "key or protocol mismatch" status when packages
-  don't decrypt, and no logging of unhandled package types.
-- **No companion client.** Linux never connects to the Windows companion,
-  so it has none of what that brings the Mac: several files and folders per
-  copy, any size, and transfer progress and cancel. The shared pieces are
-  ready in `mwb_protocol::companion` (`open`, `send_files`,
-  `receive_files`, `expand_offer_paths`, `Transfers`, `progress_line`);
-  the Mac's `companion.rs` is the client to port.
+- **No big-image downscaling** for Linux to Windows (the Mac also sends a
+  shrunken copy of images over 1 MB at once). Only needed if a real Windows
+  doesn't fetch the full-size one.
+- **No transfer progress or cancel here.** Copies through the companion can
+  be watched and cancelled on the PC only, the bar widget shows neither.
 - **No clipboard pause and no failure notifications.** The Mac's menu can
   pause clipboard sync (`clipboard_sync`), and it shows a notification when
   a copy or drag didn't get through.
 - **No Disconnect.** The Mac's menu can keep the bridge off Windows until
-  Connect, handing control back first. On Linux the only way is stopping
-  the service, which doesn't hand control back.
+  Connect. On Linux, stop the service instead, which hands control back too.
 
-Already on both, so no porting needed: fast reconnect after sleep (Linux
+Already on both, so no porting needed: several Windows PCs, the "key or
+protocol mismatch" status, logging of unhandled package types, fast reconnect after sleep (Linux
 uses logind's `PrepareForSleep`, the Mac a wall-clock watchdog), relative
 mouse mode with `windows_side` and `neighbors`, the lock-both-machines
 double-tap, keeping the screen on while Windows is in use (MWB's `Awake`

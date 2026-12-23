@@ -30,7 +30,7 @@ extra side buttons like a Logitech MX Master's back/forward, vertical and
 horizontal scroll) and keyboard both forward, via either edge-crossing or
 the `Ctrl+Alt+F1`-style hotkey switch, plain-text and image clipboard
 content syncs both ways automatically, copying a file on Windows makes it
-pasteable here too,
+pasteable here too, copying one here is new again (see **Known bugs**),
 double-tapping Windows' own lock hotkey locks this machine too, and it runs
 as an auto-starting, auto-reconnecting systemd user service. See **Known
 bugs** below for current rough edges.
@@ -42,8 +42,9 @@ the v0.103 version and pick the right one per connection, so several PCs
 don't have to update on the same day. With a PowerToys older than v0.102
 the connection opens but nothing decrypts. On v0.103, input from a real PC
 is live-tested on the Mac (2026-12-22), files and big clipboard content
-only against Microsoft's own stream class so far, and the Linux build is
-type-checked only. See `daemon/PROTOCOL.md` for the details.
+only against Microsoft's own stream class so far. The Linux build has only
+spoken either version with a stand-in for Windows in a container
+(2026-12-23), not yet with a real PC. See `daemon/PROTOCOL.md` for the details.
 
 ## Known bugs
 
@@ -56,20 +57,11 @@ type-checked only. See `daemon/PROTOCOL.md` for the details.
   in ways that aren't derivable from the VK code alone (see
   `daemon/PROTOCOL.md`'s keyboard-layout section for how to work out a fix
   for your own layout empirically).
-- **File/big-image transfer back to Windows** (Omarchy -> Windows
-  direction) doesn't work, despite a genuine, thorough attempt. Copying a
-  file or large image here does get announced to Windows correctly, and
-  this repo sends the exact packet sequence real MWB's own machine-switch
-  sends (`HideMouse` + `MachineSwitched`, addressed directly to Windows'
-  machine ID — confirmed byte-for-byte identical to a real capture from
-  Windows' own `Ctrl+Alt+F1`-style switch) — but Windows still never
-  connects to pull anything. Root cause not found after several rounds of
-  reading the actual PowerToys source; see `daemon/PROTOCOL.md`'s big-path
-  section for the full investigation, including a real bug found and fixed
-  along the way (a package-ID reuse issue that was silently blocking
-  earlier attempts, now fixed, but not sufficient on its own). Documented
-  here as an investigated, unresolved limitation rather than a quick fix
-  still to come.
+- **Files and big images from Linux to Windows** haven't been tried with a
+  real PC since the fix. They used to be announced and never fetched,
+  because Windows doesn't fetch them: it asks to be sent them
+  (`ClipboardAsk`), which the Linux build now answers as the Mac does.
+  Tested in a container against a stand-in for Windows (2026-12-23).
 
 ## How it's put together
 
@@ -81,7 +73,7 @@ type-checked only. See `daemon/PROTOCOL.md` for the details.
   VK→evdev translation via `vk_keycode.rs`, repeat-key dedup, the
   lock-combo detector, scroll-unit conversion) and the JSON config/status
   format. Entirely OS-agnostic — used unchanged by both platform builds
-  below, which only differ in how they actually inject input. See
+  below. The file transfers and the reconnecting are in here too. See
   `daemon/PROTOCOL.md` for everything reverse-engineered about the wire
   protocol, and several Windows-side PowerToys state bugs (matrix/pool
   registration, handshake checksums, package-ID dedup) that turned out to
@@ -109,8 +101,7 @@ images, both directions, formatted text not live-tested yet), Windows -> Mac fil
 copy/paste, and lock-both-machines all working end-to-end, packaged as a
 proper autostarting `.app`, all live-tested against a real Windows PC.**
 
-**Performance** (type-checked and unit-tested only, Linux type-checked
-only, not yet live-tested):
+**Performance** (type-checked and unit-tested only, not yet live-tested):
 - **After a network stall**, queued mouse moves are skipped to the latest
   one instead of replayed one by one, so the cursor catches up at once
   (both builds share the check; absolute moves only, since relative ones
@@ -487,7 +478,9 @@ only.
 the others in `other_windows_pcs`, each with its own PowerToys key. The Mac
 connects to whichever it can reach, trying `windows_ip` first, and a dropped
 connection retries the same PC before moving on. Add the Mac to each PC's
-MWB layout under the same `machine_name` and id (steps below).
+MWB layout under the same `machine_name` and id (steps below). The Linux
+build does the same (tested in a container 2026-12-23, not yet with real
+PCs).
 
 ```json
 "other_windows_pcs": [
@@ -593,30 +586,39 @@ cargo run -p mwb_mac_bridge
 
 Text and images both sync both ways automatically (text with its
 formatting on the Mac, as plain text on Linux) — copy on Windows
-and it's applied to this machine's clipboard (via `wl-copy`), copy here and
+and it's applied to this machine's clipboard (on Linux via `wl-copy`), copy here and
 it's sent to Windows (detected with `wl-paste --watch`, or by polling
 `wl-paste` every 500ms if that can't run; both need `wl-clipboard`
 installed, which is standard on Omarchy). A screenshot or
 "copy image" (no file involved) works the same way as text — a small image
 sends inline, a larger one (screenshots routinely exceed the small-path
-size limit) is announced and pulled over the same connection file transfer
-uses. Applying one side's copy to the other doesn't bounce straight back —
+size limit) is announced and goes over the same kind of connection as a
+file. Applying one side's copy to the other doesn't bounce straight back —
 each side tracks what it just applied from its peer and skips re-sending an
 exact echo of it.
 
 ## Files
 
+This is about the Linux build, see **macOS** above for the Mac.
+
 Copying a file on Windows makes it show up here as a real, pasteable
 clipboard entry (a `text/uri-list` pointing at a copy of it in a folder of
 its own under `~/.cache/omarchy-mwb-bridge-files/copies/`, deleted after a
-day) — tested end-to-end including an
-actual paste into a file manager. The reverse direction (copying a file
-here so it pastes on Windows) only gets halfway: it's correctly announced
-to Windows, but a real PowerToys install won't actually come fetch it — see
-**Known bugs** above for why. Multiple files at once aren't supported
-(matches a real limitation of Mouse Without Borders' own file-transfer
-code, not something narrowed further here) — only the first file of a
-multi-file selection is used, the rest silently ignored.
+day), live-tested including an actual paste into a file manager. A file
+copied here goes to Windows' clipboard. That's PowerToys' own way, with its
+limits: one file per copy (the first of several), 100MB at most, no
+folders.
+
+With the Windows companion app (see **macOS** above) running on the PC,
+copied files go through it instead, both ways: any number of files and
+folders, of any size. The Linux build connects to it by itself, and its
+menu on the PC can cancel a transfer. It needs a companion installed on
+2026-12-23 or later, with an older one files go PowerToys' way. A Mac and
+a Linux machine can use the same companion at the same time. Dragging
+files to or from Linux isn't supported.
+
+Everything here except the first sentence is tested in a container against
+a stand-in for the Windows side only (2026-12-23), not yet with a real PC.
 
 ## Relative mouse mode (games)
 
@@ -826,6 +828,9 @@ by hand works just as well as using the popup:
   time you save — hand-editing them only matters if you're running the
   daemon without the plugin. See **Known bugs** above for why this alone
   doesn't guarantee correct typing on every layout.
+- `other_windows_pcs` (optional) lists more Windows PCs, as on the Mac, see
+  **More than one Windows PC** above. The popup doesn't show it, so edit the
+  file for it.
 - The file contains the shared key in plaintext — keep it `chmod 600`
   (the plugin does this after every save).
 - `scroll_speed` is a plain multiplier on both vertical and horizontal
@@ -837,7 +842,13 @@ by hand works just as well as using the popup:
 
 The daemon also writes live connection status to
 `~/.local/share/omarchy-mwb-bridge/status.json` (`{connected, peer, detail,
-updated_epoch}`) — this is what the bar widget polls for display.
+updated_epoch}`) — this is what the bar widget polls for display. If what
+Windows sends can't be decrypted, it says so there: the security key
+differs, or PowerToys is older than v0.102.
+
+Stopping or restarting the service while Windows controls this machine
+hands control back to Windows first and lets go of every held key (tested
+in a container 2026-12-23, not yet with a real PC).
 
 ## Reboots
 
@@ -863,15 +874,22 @@ Past that point, everything is automatic.
 - `daemon/protocol/` — the shared, OS-agnostic crate: `mwb_protocol`
   (crypto/framing/handshake primitives), `channel` (one encrypted
   connection, in the version the PC speaks), `vk_keycode` (Windows VK → Linux
-  evdev translation), `input_handling`, `drag_drop`, `companion` (the
-  link to the Windows companion app), and `config` (reads
-  `config.json`, writes `status.json`).
+  evdev translation), `input_handling`, `drag_drop`, `rich_text` (text with
+  formatting), `big_path` (files and big clipboard content, both ways),
+  `companion` and `companion_files` (the link to the Windows companion app
+  and the files over it), `reconnect` (when to try which PC again), and
+  `config` (reads `config.json`, writes `status.json`).
 - `daemon/linux/src/bin/daemon.rs` — **the Linux daemon.** A persistent,
   auto-reconnecting client connection to Windows' message server, decoding
   Mouse/Keyboard packets into Wayland input (`daemon/linux/src/
   wayland_input.rs`); plus a listener on the same port for Windows' side
   of the connection pair (see `daemon/PROTOCOL.md` for why — it turned out
-  not to be load-bearing, but is harmless to keep).
+  not to be load-bearing, but is harmless to keep). `clipboard.rs` next to
+  it syncs the clipboard and `companion.rs` is the link to the Windows
+  companion app.
+- `daemon/linux/live-test/run.sh` — runs the Linux daemon in a container,
+  on a headless Wayland desktop against a stand-in for the Windows PC
+  (`daemon/linux/tests/live.rs`). Works on a Mac too, it only needs Docker.
 - `daemon/macos/` — the macOS menu-bar app (`src/main.rs`) and its
   packaging (`packaging/install.sh`, `Info.plist`, LaunchAgent template).
 - `windows/companion/` — the optional Windows tray app that takes over file

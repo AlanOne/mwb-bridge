@@ -12,9 +12,12 @@ sealed class Transfer
     public volatile bool Cancelled;
     /// Cuts its data connection.
     public Action Abort { get; }
+    /// The bridge it's with.
+    public string Peer { get; }
 
-    public Transfer(ulong id, bool sending, long total, Action abort)
+    public Transfer(ulong id, bool sending, long total, Action abort, string peer)
     {
+        Peer = peer;
         Id = id;
         Sending = sending;
         Total = total;
@@ -29,23 +32,25 @@ sealed class Transfer
 static class Transfers
 {
     static readonly object Lock = new();
-    static readonly Dictionary<ulong, Transfer> Active = new();
+    // Several can have the same id: files copied here go to every bridge.
+    static readonly List<Transfer> Active = new();
     // Offers cancelled lately, so a transfer of one that only starts
-    // afterwards is refused. The last few are kept.
-    static readonly LinkedList<ulong> Cancelled = new();
+    // afterwards is refused, and by which bridge (null: here, for all of
+    // them). The last few are kept.
+    static readonly LinkedList<(ulong Id, string? Peer)> Cancelled = new();
     const int RememberedCancels = 64;
     /// Transfers that finish this quickly are never shown.
     public static readonly TimeSpan ShowAfter = TimeSpan.FromSeconds(1);
 
-    /// Starts tracking offer `id`'s transfer; null if it was cancelled
-    /// already. `abort` cuts its connection on a cancel.
-    public static Transfer? Begin(ulong id, bool sending, long total, Action abort)
+    /// Starts tracking offer `id`'s transfer with bridge `peer`; null if it
+    /// was cancelled already. `abort` cuts its connection on a cancel.
+    public static Transfer? Begin(ulong id, bool sending, long total, Action abort, string peer)
     {
         lock (Lock)
         {
-            if (Cancelled.Contains(id)) return null;
-            var t = new Transfer(id, sending, total, abort);
-            Active[id] = t;
+            if (Cancelled.Any(c => c.Id == id && Same(c.Peer, peer))) return null;
+            var t = new Transfer(id, sending, total, abort, peer);
+            Active.Add(t);
             return t;
         }
     }
@@ -54,37 +59,44 @@ static class Transfers
     {
         lock (Lock)
         {
-            if (Active.TryGetValue(t.Id, out var current) && current == t) Active.Remove(t.Id);
+            Active.Remove(t);
         }
     }
 
     /// Cancels offer `id`: a running transfer of it is cut, one that hasn't
-    /// started is refused when it does. Whether one was running.
-    public static bool Cancel(ulong id)
+    /// started is refused when it does. Only bridge `peer`'s, if one is
+    /// named: it doesn't speak for the others. Whether one was running.
+    public static bool Cancel(ulong id, string? peer = null)
     {
-        Transfer? t;
+        Transfer[] cut;
         lock (Lock)
         {
-            if (!Cancelled.Contains(id))
+            if (!Cancelled.Contains((id, peer)))
             {
                 if (Cancelled.Count == RememberedCancels) Cancelled.RemoveFirst();
-                Cancelled.AddLast(id);
+                Cancelled.AddLast((id, peer));
             }
-            if (!Active.TryGetValue(id, out t)) return false;
-            t.Cancelled = true;
+            cut = Active.Where(t => t.Id == id && Same(peer, t.Peer)).ToArray();
+            foreach (var t in cut) t.Cancelled = true;
         }
-        try { t.Abort(); } catch (Exception e) { Log.Write($"Cutting transfer {id} failed: {e.Message}"); }
-        return true;
+        foreach (var t in cut)
+        {
+            try { t.Abort(); } catch (Exception e) { Log.Write($"Cutting transfer {id} failed: {e.Message}"); }
+        }
+        return cut.Length > 0;
     }
+
+    /// Whether a cancel by `by` (null: for all) is about bridge `peer`.
+    static bool Same(string? by, string peer) => by == null || string.Equals(by, peer, StringComparison.OrdinalIgnoreCase);
 
     public static bool WasCancelled(ulong id)
     {
-        lock (Lock) return Cancelled.Contains(id);
+        lock (Lock) return Cancelled.Any(c => c.Id == id);
     }
 
     public static Transfer[] Snapshot()
     {
-        lock (Lock) return Active.Values.OrderBy(t => t.Started).ThenBy(t => t.Id).ToArray();
+        lock (Lock) return Active.OrderBy(t => t.Started).ThenBy(t => t.Id).ToArray();
     }
 
     /// One line about the transfers that have run for a second or more,

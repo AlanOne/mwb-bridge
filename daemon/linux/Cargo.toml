@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 mwb_protocol = { path = "../protocol" }
+libc = "0.2"
 memfd = "0.6.6"
 rand = "0.10.2"
 serde_json = "1"

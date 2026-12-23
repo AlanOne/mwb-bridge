@@ -26,12 +26,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use mwb_protocol::big_path;
 use mwb_protocol::channel::{Channel, Purpose, Role};
 use mwb_protocol::clipboard_sync::too_old_to_send;
 use mwb_protocol::config::{self, Config};
 use mwb_protocol::drag_drop::{DragAction, DragDropState};
 use mwb_protocol::input_handling::{handle_keyboard, handle_mouse, release_keys, KeyboardState, LockComboDetector, MouseState, ScreenEdge, LLKHF_UP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
 use mwb_protocol::mwb_protocol::*;
+use mwb_protocol::reconnect::{next_delay, next_pc, RECONNECT_FIRST, RECONNECT_WORKED};
 use rand::RngExt;
 
 use cg_input::CgInput;
@@ -402,7 +404,7 @@ fn run_session(
                     channel.send_packages(stream, magic_number, packages)?;
                     println!("[client] Sent clipboard image ({len} bytes) to peer.");
                 }
-                Some(ClipboardEvent::Files(paths)) if !powertoys_only && companion::link().is_some_and(|l| l.is_connected()) && {
+                Some(ClipboardEvent::Files(paths)) if !powertoys_only && stream.peer_addr().is_ok_and(|peer| companion::link().is_some_and(|l| l.is_connected_to(peer))) && {
                     // The companion takes every file, of any size, and
                     // folders. If it turns out it can't (the link drops
                     // meanwhile), the copy comes back from
@@ -410,7 +412,7 @@ fn run_session(
                     companion::link().unwrap().offer_files(mwb_protocol::companion::CLIPBOARD_TO_WINDOWS, paths.clone(), "copy")
                 } => {}
                 Some(ClipboardEvent::Files(paths)) => {
-                    let (files, skipped) = drag_out::split_sendable(paths);
+                    let (files, skipped) = big_path::split_sendable(paths);
                     for (path, reason) in &skipped {
                         println!("{} [file-copy] Not sending {} to Windows: {reason}.", timestamp(), path.display());
                     }
@@ -432,7 +434,7 @@ fn run_session(
                             println!("{} [file-copy] {} files copied, only the first can be pasted on Windows.", timestamp(), files.len());
                         }
                         clipboard::set_pending_copy(shared, Outbound::Files(vec![first.clone()]));
-                        clipboard::announce_big(stream, &mut channel, magic_number, cfg.machine_id, clipboard::peer_machine_id(shared))?;
+                        big_path::announce_big(stream, &mut channel, magic_number, cfg.machine_id, clipboard::peer_machine_id(shared))?;
                         println!("{} [file-copy] Copied {}, announced to Windows.", timestamp(), first.display());
                     }
                 }
@@ -444,7 +446,7 @@ fn run_session(
                         println!("[client] Sent a downscaled clipboard image ({len} bytes) to peer, the full-size one follows.");
                     }
                     clipboard::set_pending_copy(shared, Outbound::Image(path));
-                    clipboard::announce_big(
+                    big_path::announce_big(
                         stream,
                         &mut channel,
                         magic_number,
@@ -859,7 +861,7 @@ fn offer_outgoing_drag(
         println!("{} [drag-out] Left with the button held, but no file is being dragged.", timestamp());
         return Ok(());
     }
-    let (files, skipped) = drag_out::split_sendable(dragged);
+    let (files, skipped) = big_path::split_sendable(dragged);
     for (path, reason) in &skipped {
         println!("{} [drag-out] Not sending {} to Windows: {reason}.", timestamp(), path.display());
     }
@@ -1159,27 +1161,6 @@ fn network_thread(cfg: Config) {
     }
 }
 
-// How long to wait before reconnecting: RECONNECT_FIRST after a connection
-// that got through the handshake and lasted RECONNECT_WORKED, then doubling up to RECONNECT_MAX while
-// attempts keep failing.
-const RECONNECT_FIRST: Duration = Duration::from_millis(250);
-const RECONNECT_MAX: Duration = Duration::from_secs(4);
-const RECONNECT_WORKED: Duration = Duration::from_secs(5);
-
-fn next_delay(previous: Duration, worked: bool) -> Duration {
-    if worked { RECONNECT_FIRST } else { (previous * 2).min(RECONNECT_MAX) }
-}
-
-/// Which Windows PC to try after PC `i` of `count`: the same one again if
-/// its session got through the handshake (a real connection that dropped),
-/// else the next. Deciding by handshake rather than by how long the attempt
-/// took matters: a PC that is on the network but not listening only fails
-/// after every address has timed out (~15s), which looked like a real
-/// connection and kept the loop on that PC forever (seen live 2026-11-14).
-fn next_pc(i: usize, count: usize, handshook: bool) -> usize {
-    if handshook { i } else { (i + 1) % count }
-}
-
 /// Writes a starter config.json (with an obviously-fake security key and
 /// Windows host) if none exists yet, so "Edit Config..." always has
 /// something to open rather than erroring on a missing file. Never
@@ -1229,38 +1210,3 @@ fn main() {
 }
 
 mod tray;
-
-#[cfg(test)]
-mod tests {
-    use super::next_pc;
-
-    #[test]
-    fn retries_a_pc_that_completed_the_handshake() {
-        assert_eq!(next_pc(0, 2, true), 0);
-        assert_eq!(next_pc(1, 2, true), 1);
-    }
-
-    #[test]
-    fn moves_on_from_a_pc_that_never_completed_the_handshake() {
-        // Unreachable, slow to time out, or the wrong key: all the same.
-        assert_eq!(next_pc(0, 2, false), 1);
-        assert_eq!(next_pc(1, 2, false), 0);
-    }
-
-    #[test]
-    fn reconnects_back_off_until_a_connection_works() {
-        use super::{next_delay, RECONNECT_FIRST, RECONNECT_MAX};
-        use std::time::Duration;
-        let mut delay = RECONNECT_FIRST;
-        let waits: Vec<u128> = (0..6).map(|_| { delay = next_delay(delay, false); delay.as_millis() }).collect();
-        assert_eq!(waits, vec![500, 1000, 2000, 4000, 4000, 4000]);
-        assert_eq!(next_delay(RECONNECT_MAX, true), RECONNECT_FIRST);
-        assert_eq!(next_delay(Duration::from_millis(250), true), Duration::from_millis(250));
-    }
-
-    #[test]
-    fn a_single_pc_is_always_retried() {
-        assert_eq!(next_pc(0, 1, false), 0);
-        assert_eq!(next_pc(0, 1, true), 0);
-    }
-}

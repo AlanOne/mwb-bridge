@@ -10,7 +10,6 @@
 // shared `mwb_protocol` crate: only clipboard access and codec conversion
 // are macOS-specific.
 
-use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -22,19 +21,13 @@ use arboard::{Clipboard, ImageData};
 use image::ExtendedColorType;
 use image::codecs::png::PngEncoder;
 use image::ImageEncoder;
-use mwb_protocol::channel::{Channel, Purpose, Role};
+use mwb_protocol::big_path::{self, FILE_LISTEN_PORT, Item, open_pull, safe_file_name, windows_clipboard_addr};
 use mwb_protocol::clipboard_sync::Synced;
 use mwb_protocol::config::Config;
 use mwb_protocol::mwb_protocol::*;
 use mwb_protocol::rich_text::{MAX_TEXT_WITH_FORMATTING, RichText};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString};
 use objc2_foundation::{NSData, NSString};
-
-// The separate "clipboard server" port (BASE_PORT) that big-path bytes
-// travel over — a distinct TCP connection from the message server, opened
-// on demand in whichever direction a big-path transfer is actually
-// happening. Same port Linux's daemon.rs uses.
-pub const FILE_LISTEN_PORT: u16 = 15100;
 
 /// Something copied here, and when, so it isn't sent long after.
 pub struct LocalCopy {
@@ -66,19 +59,11 @@ pub enum Outbound {
     Files(Vec<PathBuf>),
 }
 
-/// One file of pending content, and the name its header carries.
-type Item = (PathBuf, String);
-
-/// What `outbound` sends, one item per transfer. A file goes by its base
-/// name, the only part of the header's name Windows keeps, behind a `/`
-/// (see `file_header_name`).
+/// What `outbound` sends, one item per transfer.
 fn outbound_items(outbound: &Outbound) -> Vec<Item> {
     match outbound {
-        Outbound::Image(path) => vec![(path.clone(), BIG_PATH_IMAGE_NAME.to_string())],
-        Outbound::Files(paths) => paths
-            .iter()
-            .map(|p| (p.clone(), file_header_name(&p.file_name().map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned()))))
-            .collect(),
+        Outbound::Image(path) => vec![big_path::image_item(path)],
+        Outbound::Files(paths) => paths.iter().map(|p| big_path::file_item(p)).collect(),
     }
 }
 
@@ -593,130 +578,6 @@ fn read_local_clipboard_files() -> Vec<PathBuf> {
     Clipboard::new().ok().and_then(|mut cb| cb.get().file_list().ok()).unwrap_or_default()
 }
 
-/// Announces big-path content (a big image, or a copied file) to the peer:
-/// the `Clipboard` beat, then — if we've learned the peer's machine ID from
-/// something it's sent us already — a `MachineSwitched` addressed directly
-/// to it. Windows only fetches announced content around a switch
-/// (Receiver.cs's MachineSwitched case, or its own switch back to itself
-/// within 30s of the beat); the `MachineSwitched` makes it fetch right away,
-/// which reaches us as a ClipboardAsk (see `push_to_windows`). Real switches
-/// also send `HideMouse` first; it's left out here, since on Windows it
-/// hides the cursor and releases every held key while the user is still
-/// working on the Mac.
-pub fn announce_big(
-    stream: &mut TcpStream,
-    channel: &mut Channel,
-    magic_number: u32,
-    src_id: u32,
-    peer_machine_id: Option<u32>,
-) -> std::io::Result<()> {
-    use rand::RngExt;
-    let mut beat = build_clipboard_beat(rand::rng().random(), src_id);
-    channel.send_package(stream, magic_number, &mut beat)?;
-
-    if let Some(des_id) = peer_machine_id {
-        let mut switched = build_machine_switched(rand::rng().random(), src_id, des_id);
-        channel.send_package(stream, magic_number, &mut switched)?;
-    } else {
-        eprintln!("(clipboard: haven't learned the peer's machine ID yet, skipping MachineSwitched — beat sent alone, may not trigger a real pull)");
-    }
-    Ok(())
-}
-
-/// Returns `addr` with its port changed, preserving an IPv6 address's scope
-/// ID/flow info if present — see the Linux build's identical helper for why
-/// this matters (a plain `SocketAddr::new` silently drops a link-local
-/// IPv6 address's scope ID, breaking the connection).
-fn with_port(addr: SocketAddr, port: u16) -> SocketAddr {
-    match addr {
-        SocketAddr::V4(v4) => SocketAddr::new((*v4.ip()).into(), port),
-        SocketAddr::V6(v6) => SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), port, v6.flowinfo(), v6.scope_id())),
-    }
-}
-
-/// Opens a connection to Windows' clipboard-server socket (port 15100), at
-/// the address the live message connection already uses (see PROTOCOL.md
-/// on why not to resolve the hostname again).
-fn connect_to_windows_clipboard_port(cfg: &Config, peer_addr: Option<SocketAddr>) -> std::io::Result<TcpStream> {
-    connect_clipboard(windows_clipboard_addr(cfg, peer_addr)?)
-}
-
-fn windows_clipboard_addr(cfg: &Config, peer_addr: Option<SocketAddr>) -> std::io::Result<SocketAddr> {
-    use std::net::ToSocketAddrs;
-    match peer_addr {
-        Some(addr) => Ok(with_port(addr, FILE_LISTEN_PORT)),
-        None => {
-            let host = cfg.windows_ip.rsplit_once(':').map(|(h, _)| h).unwrap_or(&cfg.windows_ip);
-            (host, FILE_LISTEN_PORT).to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other("Windows' address didn't resolve"))
-        }
-    }
-}
-
-fn connect_clipboard(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    let stream = TcpStream::connect(addr)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
-    Ok(stream)
-}
-
-/// A pull from Windows' clipboard-server socket with the header read, ready
-/// for its body.
-struct Pull {
-    stream: TcpStream,
-    channel: Channel,
-    size: usize,
-    name: String,
-}
-
-impl Pull {
-    fn read_body_into(&mut self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        self.channel.receive_body(&mut self.stream, self.size, out)
-    }
-}
-
-/// Connects to Windows' separate clipboard-server socket (port 15100) and
-/// reads the header of whatever it has for us: a big-path image (name
-/// `"image"`), big-path text (name `"text"`) or a copied or dragged file
-/// (name = its full Windows path).
-/// `post_action` tells Windows why we're asking (`POST_ACTION_*`). What
-/// Windows can't send comes as a size-0 header that says why, which is the
-/// error then (see `refusal`).
-fn open_pull(cfg: &Config, peer_addr: Option<SocketAddr>, post_action: u32) -> std::io::Result<Pull> {
-    let mut stream = connect_to_windows_clipboard_port(cfg, peer_addr)?;
-    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Client, Purpose::Clipboard)?;
-
-    // Pulling/receiving, so our handshake type is Clipboard (not
-    // ClipboardPush — that's Windows' side, since it's about to push the
-    // actual bytes). No finalize_send_buf here — this handshake has no
-    // checksum/magic-number scheme, unlike the message server's.
-    let hs = build_clipboard_handshake_with_action(PACKAGE_TYPE_CLIPBOARD, post_action, cfg.machine_id, &cfg.machine_name);
-    channel.clipboard_handshake(&mut stream, &hs, false)?;
-
-    let mut header = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
-    channel.receive(&mut stream, &mut header)?;
-    let Some((size, name)) = parse_file_header(&header) else {
-        return Err(std::io::Error::other("Windows sent something unreadable"));
-    };
-    if size == 0 {
-        return Err(std::io::Error::other(refusal(&name)));
-    }
-    if size > MAX_CLIPBOARD_FILE_SIZE {
-        return Err(std::io::Error::other(format!("{} is over 100 MB", safe_file_name(&name))));
-    }
-    Ok(Pull { stream, channel, size, name })
-}
-
-/// Why Windows sent nothing, from the name in its size-0 header:
-/// `C:\path\name - Folder is not supported, zip it first!`, or
-/// `C:\path\name not found!`, or just the path for an empty file.
-fn refusal(name: &str) -> String {
-    match name.rsplit_once(" - ") {
-        Some((path, why)) if why.ends_with('!') => format!("{}: {}", safe_file_name(path), why.trim_end_matches('!')),
-        _ if name.ends_with('!') => safe_file_name(name.trim_end_matches('!')),
-        _ => format!("{} is empty", safe_file_name(name)),
-    }
-}
-
 /// Pulls whatever Windows announced for copy and paste and puts it on the
 /// clipboard once fully received. Mirrors the Linux build's
 /// `pull_file_from_windows`.
@@ -827,66 +688,17 @@ pub fn fetch_dragged_file(cfg: &Config, peer_addr: Option<SocketAddr>, dir: &std
     Ok(dest)
 }
 
-/// The header's `name` is a full Windows path (`C:\Users\...\file.txt`) —
-/// `Path::file_name` only splits on `/` here, so split on both manually
-/// (the Linux build hit this live: a file landed named with the literal
-/// full path). Also refuses `.`/`..`/empty, which would otherwise make
-/// `dir.join` resolve outside the received-files directory.
-pub(crate) fn safe_file_name(windows_path: &str) -> String {
-    let base = windows_path.rsplit(['/', '\\']).next().unwrap_or(windows_path).trim();
-    match base {
-        "" | "." | ".." => "received-file".to_string(),
-        _ => base.to_string(),
-    }
-}
-
-/// Sends one item as the 1024-byte header plus body, over a clipboard-
-/// server connection whose handshake is done.
-/// With `current` set, it stops (an error, the connection then dropped)
-/// once the clipboard moves past that generation.
-fn send_item(out: &mut impl std::io::Write, channel: &mut Channel, (path, name): &Item, current: Option<u64>) -> std::io::Result<()> {
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len() as usize;
-    // Not even the header for content that's already stale.
-    if superseded(current) {
-        return Err(superseded_error());
-    }
-    let header = build_file_header(size, name);
-    channel.send(out, &header)?;
-    channel.send_body(out, &mut std::io::BufReader::new(&mut file), size)?;
-    println!("[big-send] Sent {name:?} ({size} bytes) to Windows.");
-    Ok(())
-}
-
 /// Serves the pending big-path content to a peer that just connected to
-/// our clipboard-server listener (port 15100) to pull it — mirrors the
-/// Linux build's `serve_file_to_peer`.
-fn serve_pending(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option<Outbound>>>) -> std::io::Result<()> {
-    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Server, Purpose::Clipboard)?;
-
-    // Answering a pull, v0.103+ only takes a Clipboard, as real MWB answers
-    // on every version. v0.102 got ClipboardPush from here all along.
-    let answer = if channel.peer_is_proven() { PACKAGE_TYPE_CLIPBOARD } else { PACKAGE_TYPE_CLIPBOARD_PUSH };
-    let hs = build_clipboard_handshake(answer, cfg.machine_id, &cfg.machine_name);
-    channel.clipboard_handshake(&mut stream, &hs, true)?;
-
-    // A pull carries one file, so only the first of several. Windows
-    // usually asks for a push instead (see push_to_windows); it only pulls
-    // over a message connection it opened itself.
-    let first = {
+/// our clipboard-server listener (port 15100) to pull it.
+fn serve_pending(stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option<Outbound>>>) -> std::io::Result<()> {
+    big_path::serve(stream, cfg, || {
         let pending = pending.lock().unwrap();
         // A copy that a newer one has replaced isn't offered any more, nor
         // any while syncing is paused.
         let generation = PENDING_GENERATION.load(Ordering::SeqCst);
         let stale = generation != u64::MAX && (!sync_on() || superseded(Some(generation)));
         pending.as_ref().filter(|_| !stale).and_then(|o| outbound_items(o).into_iter().next())
-    };
-    let Some(item) = first else {
-        let header = build_file_header(0, "Nothing currently available");
-        channel.send(&mut stream, &header)?;
-        return Ok(());
-    };
-    send_item(&mut stream, &mut channel, &item, None)
+    })
 }
 
 /// Answers Windows' ClipboardAsk: connects to *its* clipboard-server port
@@ -971,95 +783,21 @@ fn superseded(generation: Option<u64>) -> bool {
     generation.is_some_and(|g| CLIPBOARD_GENERATION.load(Ordering::SeqCst) != g)
 }
 
-fn superseded_error() -> std::io::Error {
-    std::io::Error::other("a newer copy replaced it")
-}
-
-/// Writes to `inner` in pieces of at most 64KB, failing before any piece
-/// once the clipboard has moved past `generation`: so a push of stale
-/// content stops within one piece, even when the last of it was already
-/// read from disk.
-struct WhileCurrent<W> {
-    inner: W,
-    generation: Option<u64>,
-}
-
-impl<W: std::io::Write> std::io::Write for WhileCurrent<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if superseded(self.generation) {
-            return Err(superseded_error());
-        }
-        self.inner.write(&buf[..buf.len().min(64 * 1024)])
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// Ends a connection with a reset rather than a close: Windows then gets a
-/// read error, which it only logs, instead of an end of data, after which
-/// it would apply a complete body (stale content over a newer copy) or
-/// show an error toast for a short one.
-fn reset(stream: &TcpStream) {
-    use std::os::fd::AsRawFd;
-    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
-    // SAFETY: a live socket and a correctly sized linger struct.
-    unsafe {
-        libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, &linger as *const _ as *const libc::c_void, std::mem::size_of::<libc::linger>() as libc::socklen_t);
-    }
-}
-
-/// Pushes each item over its own connection to `addr`, strictly one after
-/// another: Windows handles one transfer at a time and refuses a new one
-/// that waits more than 3s for the last (Clipboard.cs's
-/// ExecuteClipboardReceive). A failed item is logged and skipped.
-/// `current`: the clipboard generation these items belong to, if they're
-/// clipboard content (see CLIPBOARD_GENERATION).
+/// Pushes `items` to Windows (see `big_path::push_all`) and tells the user
+/// about those that failed. `current`: the clipboard generation they belong
+/// to, if they're clipboard content (see CLIPBOARD_GENERATION).
 fn push_items(cfg: &Config, addr: SocketAddr, post_action: u32, items: &[Item], current: Option<u64>) {
-    let mut failed = Vec::new();
-    let mut why = String::new();
-    for (i, item) in items.iter().enumerate() {
-        if let Err(e) = push_item(cfg, addr, post_action, item, current) {
-            eprintln!("[big-send] Sending {:?} ({} of {}) failed: {e}", item.1, i + 1, items.len());
-            let name = item.0.file_name().unwrap_or_default().to_string_lossy();
-            failed.push(if item.1 == BIG_PATH_IMAGE_NAME { "the full-size image".into() } else { name });
-            why = e.to_string();
-        }
-    }
-    if failed.is_empty() || superseded(current) {
-        return;
-    }
-    let body = format!("Couldn't send {}: {why}", crate::notify::names(&failed));
+    let failed = big_path::push_all(cfg, addr, post_action, items, &|| !superseded(current));
+    let Some((_, why)) = failed.last().filter(|_| !superseded(current)) else { return };
+    let names: Vec<_> = failed
+        .iter()
+        .map(|((path, name), _)| if name == BIG_PATH_IMAGE_NAME { "the full-size image".into() } else { path.file_name().unwrap_or_default().to_string_lossy() })
+        .collect();
+    let body = format!("Couldn't send {}: {why}", crate::notify::names(&names));
     match current {
         Some(copy) => crate::notify::copy_problem(&crate::notify::TO_WINDOWS, copy, "Copy to Windows failed", &body),
         None => crate::notify::problem("Drag to Windows failed", &body),
     }
-}
-
-fn push_item(cfg: &Config, addr: SocketAddr, post_action: u32, item: &Item, current: Option<u64>) -> std::io::Result<()> {
-    let mut stream = connect_clipboard(addr)?;
-    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Client, Purpose::Clipboard)?;
-
-    let hs = build_clipboard_handshake_with_action(PACKAGE_TYPE_CLIPBOARD_PUSH, post_action, cfg.machine_id, &cfg.machine_name);
-    channel.clipboard_handshake(&mut stream, &hs, true)?;
-
-    let sent = send_item(&mut WhileCurrent { inner: &mut stream, generation: current }, &mut channel, item, current);
-    // Superseded while (or just after) sending: reset rather than close, so
-    // Windows doesn't apply it, or toast about a short one.
-    if superseded(current) {
-        reset(&stream);
-        return Err(superseded_error());
-    }
-    sent?;
-    // Windows keeps reading past the file's size until we close our side,
-    // then saves the file and closes its side: wait for that, so the next
-    // transfer doesn't arrive while this one is still being saved.
-    stream.shutdown(std::net::Shutdown::Write)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest);
-    Ok(())
 }
 
 /// Listens on the clipboard-server port for Windows connecting in to pull
@@ -1107,87 +845,16 @@ pub fn peer_machine_id(shared: &ClipboardShared) -> Option<u32> {
 
 
 #[cfg(test)]
-mod push_tests {
-    use super::*;
-
-    /// Plays Windows' side of pushed transfers (Clipboard.cs's receive
-    /// path) for `count` connections, on v0.103+ (`records`) or v0.102:
-    /// handshake, header, body, then keeps reading until the sender closes its side, as Windows does, and only
-    /// then closes. Returns each file's name and bytes.
-    fn fake_windows(listener: TcpListener, key: String, count: usize, records: bool) -> std::thread::JoinHandle<Vec<(String, Vec<u8>, u32)>> {
-        std::thread::spawn(move || {
-            let mut received = Vec::new();
-            for _ in 0..count {
-                let (mut s, _) = listener.accept().unwrap();
-                let mut channel = Channel::open_as_windows(&mut s, &key, Role::Server, Purpose::Clipboard, records).unwrap();
-                let hs = build_clipboard_handshake(PACKAGE_TYPE_CLIPBOARD, 7, "windows");
-                let peer_hs = channel.clipboard_handshake(&mut s, &hs, false).unwrap();
-                assert_eq!(peer_hs[0], PACKAGE_TYPE_CLIPBOARD_PUSH);
-                let post_action = unpack_u32_le(&peer_hs, 16);
-                let mut header = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
-                channel.receive(&mut s, &mut header).unwrap();
-                let (size, name) = parse_file_header(&header).unwrap();
-                let mut body = Vec::new();
-                channel.receive_body(&mut s, size, &mut body).unwrap();
-                // Windows reads on past the size until the sender closes.
-                let mut rest = Vec::new();
-                s.read_to_end(&mut rest).unwrap();
-                received.push((name, body, post_action));
-            }
-            received
-        })
-    }
-
-    #[test]
-    fn several_files_are_pushed_one_connection_each_in_order() {
-        let dir = std::env::temp_dir().join(format!("mwb-push-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // A name starting with "image" would be taken for clipboard data
-        // if it went bare (B12).
-        let (a, b) = (dir.join("image001.txt"), dir.join("two.bin"));
-        std::fs::write(&a, b"first file").unwrap();
-        std::fs::write(&b, vec![7u8; 64]).unwrap(); // a multiple of 32: needs the full padding tail
-
-        for records in [true, false] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let key = "SharedKey0123456".to_string();
-            let windows = fake_windows(listener, key.clone(), 2, records);
-
-            let cfg: Config = serde_json::from_value(serde_json::json!({
-                "security_key": key, "windows_ip": "unused", "machine_name": "mac", "machine_id": 3,
-            }))
-            .unwrap();
-            push_items(&cfg, addr, POST_ACTION_DESKTOP, &outbound_items(&Outbound::Files(vec![a.clone(), b.clone()])), None);
-
-            let received = windows.join().unwrap();
-            assert_eq!(received, vec![
-                ("/image001.txt".to_string(), b"first file".to_vec(), POST_ACTION_DESKTOP),
-                ("/two.bin".to_string(), vec![7u8; 64], POST_ACTION_DESKTOP),
-            ]);
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-#[cfg(test)]
 mod generation_tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
-    fn a_clipboard_push_stops_once_something_newer_is_copied() {
+    fn a_newer_copy_makes_a_clipboard_push_stale() {
         let generation = CLIPBOARD_GENERATION.load(Ordering::SeqCst);
-        let mut sink = Vec::new();
-        let mut out = WhileCurrent { inner: &mut sink, generation: Some(generation) };
-        out.write_all(&[1u8; 100_000]).unwrap();
+        assert!(!superseded(Some(generation)));
         copied();
-        assert!(out.write(&[1u8]).is_err());
         assert!(superseded(Some(generation)));
-        assert_eq!(sink.len(), 100_000);
         // A drag's file (no generation) goes regardless.
-        let mut drag = WhileCurrent { inner: Vec::new(), generation: None };
-        assert_eq!(drag.write(&[1u8]).unwrap(), 1);
         assert!(!superseded(None));
     }
 }
@@ -1224,13 +891,6 @@ mod watcher_tests {
         assert!(!synced.is_new(pixels(1)));
         assert!(synced.is_new(pixels(2)));
         assert!(matches!(event_for(pixels(2)), Some(ClipboardEvent::Image(_))));
-    }
-
-    #[test]
-    fn windows_reasons_for_sending_nothing_are_readable() {
-        assert_eq!(refusal(r"C:\Users\a\My - Stuff - Folder is not supported, zip it first!"), "My - Stuff: Folder is not supported, zip it first");
-        assert_eq!(refusal(r"C:\Users\a\gone.txt not found!"), "gone.txt not found");
-        assert_eq!(refusal(r"C:\Users\a\none.txt"), "none.txt is empty");
     }
 
     #[test]

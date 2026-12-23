@@ -3,22 +3,23 @@
 // feeds decoded Mouse/Keyboard packets into the Wayland injector. See
 // PROTOCOL.md for the wire protocol this implements.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
+use mwb_omarchy_bridge::clipboard::{self, ClipboardEvent, ClipboardShared, LocalCopy};
+use mwb_omarchy_bridge::companion::{Copy, Link};
 use mwb_omarchy_bridge::wayland_input::WaylandInput;
+use mwb_protocol::big_path;
 use mwb_protocol::channel::{Channel, Purpose, Role};
-use mwb_protocol::clipboard_sync::{too_old_to_send, Synced};
+use mwb_protocol::clipboard_sync::too_old_to_send;
 use mwb_protocol::config::{self, Config};
-use mwb_protocol::file_uri::{parse_uri_list, percent_encode_path};
 use mwb_protocol::mwb_protocol::*;
-use mwb_protocol::rich_text::RichText;
+use mwb_protocol::reconnect::{next_delay, next_pc, RECONNECT_FIRST, RECONNECT_WORKED};
 use rand::RngExt;
 
 // Same message-server port MWB uses on every machine (BASE_PORT + 1). We
@@ -28,10 +29,6 @@ use rand::RngExt;
 // since real Mouse/Keyboard forwarding already works over the connection we
 // initiate; this side only needs to complete the handshake and stay open.
 const LISTEN_PORT: u16 = 15101;
-// The separate "clipboard server" port (BASE_PORT) that file bytes travel
-// over — a distinct TCP connection from the message server above, opened
-// on demand in whichever direction a file transfer is actually happening.
-const FILE_LISTEN_PORT: u16 = 15100;
 
 // How long any single read or write may block before we give up on a
 // connection. Without this, a connection that goes silently dead (no RST,
@@ -69,270 +66,6 @@ fn set_socket_timeouts(stream: &TcpStream) {
 // see that module's doc comment. `WaylandInput`'s `InputSink` impl (in
 // wayland_input.rs) is this platform's only actual divergence.
 use mwb_protocol::input_handling::{handle_keyboard, handle_mouse, release_keys, KeyboardState, LockComboDetector, MouseState, ScreenEdge, LLKHF_UP};
-
-/// Shared state between the client connection's receive loop, the file-
-/// server listener (port 15100), and the local clipboard-watcher thread —
-/// bundled together since nearly every clipboard-related function needs at
-/// least one of these. Cloning is just cloning the inner `Arc`s.
-#[derive(Clone)]
-struct ClipboardShared {
-    // What the watcher doesn't send (back) to Windows.
-    synced: Arc<Mutex<Synced<Content>>>,
-    // Counts everything that's new on either side's clipboard, so something
-    // big that takes a while to arrive doesn't land over a newer copy.
-    latest: Arc<AtomicU64>,
-    // To the clipboard thread, which puts everything from Windows on the
-    // clipboard, in order (see `put_if_latest`).
-    puts: Sender<(u64, Put)>,
-    // What's currently available to serve when Windows connects to our
-    // file-server listener (big-path only — small-path file/image sync
-    // sends inline and never touches this) — set when the local clipboard
-    // watcher detects new local big-path content, read by that listener.
-    pending_outbound: Arc<Mutex<Option<PendingOutbound>>>,
-    // Windows' own machine ID, learned from the Src field of anything it's
-    // sent us — needed to address a MachineSwitched package directly to
-    // it. Persisted here (not just a per-connection local) so a reconnect
-    // doesn't forget it and go a full round without being able to send
-    // MachineSwitched — it's the same physical Windows install and this
-    // essentially never changes short of a PowerToys reset.
-    peer_machine_id: Arc<Mutex<Option<u32>>>,
-}
-
-type Put = Box<dyn FnOnce() + Send>;
-
-impl ClipboardShared {
-    fn new() -> Self {
-        let latest = Arc::new(AtomicU64::new(0));
-        let (puts, rx) = mpsc::channel::<(u64, Put)>();
-        let newest = latest.clone();
-        std::thread::spawn(move || {
-            for (number, put) in rx {
-                if newest.load(Ordering::SeqCst) == number {
-                    put();
-                } else {
-                    println!("(clipboard: something newer was copied while that arrived, not putting it on the clipboard)");
-                }
-            }
-        });
-        Self {
-            synced: Arc::new(Mutex::new(Synced::new(None))),
-            latest,
-            puts,
-            pending_outbound: Arc::new(Mutex::new(None)),
-            peer_machine_id: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-impl ClipboardShared {
-    /// Something new was copied, here or on Windows. Returns its number,
-    /// for `put_if_latest`.
-    fn new_content(&self) -> u64 {
-        self.latest.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    /// Has `put` run on the clipboard thread unless something newer than
-    /// `number` was copied by then. Not on the caller's thread: that may be
-    /// the one that handles input, which mustn't wait for `wl-copy`.
-    fn put_if_latest(&self, number: u64, put: impl FnOnce() + Send + 'static) {
-        let _ = self.puts.send((number, Box::new(put)));
-    }
-
-    /// Puts `content` from Windows on the clipboard: `bytes`, with `wl-copy
-    /// args`, in a way the watcher won't take for a copy made here. Whether
-    /// it worked.
-    fn put_on_clipboard(&self, content: Content, args: &[&str], bytes: Vec<u8>) -> bool {
-        let result = self.synced.lock().unwrap().apply(content, || wl_copy(args, bytes));
-        if let Err(e) = &result {
-            eprintln!("(clipboard: wl-copy failed: {e})");
-        }
-        result.is_ok()
-    }
-}
-
-/// Runs `wl-copy args` with `bytes` as its input. It exits as soon as it has
-/// them (a copy of it stays behind to serve them); one that hangs is ended.
-fn wl_copy(args: &[&str], bytes: Vec<u8>) -> std::io::Result<()> {
-    let mut child = Command::new("wl-copy").args(args).stdin(Stdio::piped()).spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&bytes);
-        });
-    }
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait()? {
-            Some(status) if status.success() => return Ok(()),
-            Some(status) => return Err(std::io::Error::other(status.to_string())),
-            None if started.elapsed() > Duration::from_secs(10) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(std::io::Error::other("it didn't finish within 10s"));
-            }
-            None => std::thread::sleep(Duration::from_millis(5)),
-        }
-    }
-}
-
-/// What's on the clipboard, as the watcher reads it.
-#[derive(Clone, PartialEq)]
-enum Content {
-    File(PathBuf),
-    Text(String),
-    /// PNG bytes.
-    Image(Vec<u8>),
-}
-
-/// A local file on disk ready to serve over the big-path clipboard-server
-/// connection — either a real file (served under its own name) or a
-/// clipboard image over the small-path size threshold (written to a temp
-/// file, served under the literal `BIG_PATH_IMAGE_NAME` tag real MWB uses
-/// for this case instead of a filename).
-#[derive(Clone)]
-enum PendingOutbound {
-    File(PathBuf),
-    Image(PathBuf),
-}
-
-/// Something the local clipboard-watcher thread found copied here, and when
-/// (so it isn't sent long after), for the client connection's send loop.
-struct LocalCopy {
-    at: SystemTime,
-    event: ClipboardEvent,
-}
-
-enum ClipboardEvent {
-    Text(String),
-    File(PathBuf),
-    Image(Vec<u8>),
-    BigImage(PathBuf),
-}
-
-/// Puts text from Windows on the clipboard. Without its formatting:
-/// `wl-copy` offers one type at a time, and plain text can be pasted
-/// anywhere.
-fn apply_incoming_clipboard_text(compressed: &[u8], shared: &ClipboardShared) {
-    let text = match RichText::decode(compressed) {
-        Ok(rich) => rich.text,
-        Err(e) => {
-            eprintln!("(clipboard: ignoring text from Windows: {e})");
-            return;
-        }
-    };
-    if shared.put_on_clipboard(Content::Text(text.clone()), &[], text.as_bytes().to_vec()) {
-        println!("(clipboard: applied {} chars from Windows)", text.chars().count());
-    }
-}
-
-/// What `wl-paste args` prints, if it succeeds. The app that has the
-/// clipboard writes it, so one that hangs is given up on after 5s.
-fn wl_paste(args: &[&str]) -> Option<Vec<u8>> {
-    let mut child = Command::new("wl-paste").args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
-    });
-    let out = rx.recv_timeout(Duration::from_secs(5));
-    if out.is_err() {
-        eprintln!("(clipboard: gave up reading it, the app that copied doesn't answer)");
-        let _ = child.kill();
-    }
-    let status = child.wait().ok()?;
-    out.ok()?.ok().filter(|_| status.success())
-}
-
-/// Reads the Linux clipboard's current plain-text content, if any. `wl-paste`
-/// exits non-zero (empty stdout) when the clipboard is empty or holds a
-/// non-text format (confirmed empirically) — both cases just mean "nothing
-/// to sync right now", not an error.
-fn read_local_clipboard_text() -> Option<String> {
-    wl_paste(&["--no-newline", "--type", "text/plain"]).map(|out| String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Reads the Linux clipboard's current `text/uri-list` content (what file
-/// managers put there on copy), if any — same non-zero-exit-means-nothing
-/// convention as `read_local_clipboard_text`.
-fn read_local_clipboard_uri_list() -> Option<String> {
-    wl_paste(&["--no-newline", "--type", "text/uri-list"]).map(|out| String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Reads the Linux clipboard's current `image/png` content as raw bytes, if
-/// any — same non-zero-exit-means-nothing convention as
-/// `read_local_clipboard_text`, but binary-safe (no `--no-newline`, which
-/// is a text-only concern; PNG bytes are used byte-for-byte as-is).
-fn read_local_clipboard_image() -> Option<Vec<u8>> {
-    wl_paste(&["--type", "image/png"])
-}
-
-/// The first file in a `text/uri-list` blob. Real MWB's own file transfer
-/// only ever handles one file per send anyway (see PROTOCOL.md), so a
-/// multi-file selection here just takes the first and silently drops the
-/// rest, matching that limitation rather than trying to exceed it.
-fn parse_first_file_uri(uri_list: &str) -> Option<PathBuf> {
-    parse_uri_list(uri_list).into_iter().next()
-}
-
-/// Where received files get written before being placed on the clipboard —
-/// mirrors the plugin's existing `~/.cache/omarchy-mwb-bridge-*` naming.
-fn clipboard_files_dir() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME not set");
-    PathBuf::from(home).join(".cache/omarchy-mwb-bridge-files")
-}
-
-/// Strips the `:port` suffix from `windows_ip` (stored as `"host:15101"`)
-/// to get the bare host for connecting to Windows' *other* port, 15100.
-fn windows_clipboard_host(windows_ip: &str) -> &str {
-    windows_ip.rsplit_once(':').map(|(host, _)| host).unwrap_or(windows_ip)
-}
-
-/// Returns `addr` with its port changed, preserving an IPv6 address's scope
-/// ID and flow info if present. Plain `SocketAddr::new(addr.ip(), port)`
-/// silently drops the scope ID — fine for a global IPv6/IPv4 address, but
-/// breaks a link-local one (`fe80::...`), which needs it to be routable at
-/// all. Confirmed live: a file-pull connection failed with "Invalid
-/// argument" (EINVAL) after reconstructing a link-local peer address this
-/// way — this network happened to route the message-server connection over
-/// global IPv6 in most tests, masking the bug until it didn't.
-fn with_port(addr: std::net::SocketAddr, port: u16) -> std::net::SocketAddr {
-    match addr {
-        std::net::SocketAddr::V4(v4) => std::net::SocketAddr::new((*v4.ip()).into(), port),
-        std::net::SocketAddr::V6(v6) => {
-            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), port, v6.flowinfo(), v6.scope_id()))
-        }
-    }
-}
-
-/// Extracts the filename from a full **Windows** path (e.g.
-/// `C:\Users\Alan\Downloads\file.txt`), which the file-transfer header's
-/// `name` field always is for a normal file copy. `std::path::Path` isn't
-/// safe for this on Linux — it only recognizes `/` as a separator on this
-/// platform, so `Path::new(windows_path).file_name()` returns the *entire*
-/// backslash-laden string as one component (confirmed live: a received
-/// file landed named literally `C:\Users\Alan\Downloads\copytest.txt`).
-fn windows_basename(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// Applies a received file to the Linux clipboard as a `text/uri-list`
-/// entry (the standard GTK/Wayland equivalent of Windows' `CF_HDROP`).
-fn apply_incoming_clipboard_file(dest: &Path, shared: &ClipboardShared) {
-    let uri = format!("file://{}\n", percent_encode_path(&dest.to_string_lossy()));
-    shared.put_on_clipboard(Content::File(dest.to_path_buf()), &["--type", "text/uri-list"], uri.into_bytes());
-}
-
-/// Applies received clipboard-image bytes directly to the Linux clipboard
-/// as `image/png` — no decoding needed, real MWB's wire payload for
-/// ClipboardImage is already a plain PNG file verbatim (confirmed from
-/// source: `image.Save(stream, ImageFormat.Png)` on the sending side,
-/// `Image.FromStream` on receipt), unlike text there's no tag/SEP wrapper
-/// or compression to undo.
-fn apply_incoming_clipboard_image(png_bytes: &[u8], shared: &ClipboardShared) {
-    if shared.put_on_clipboard(Content::Image(png_bytes.to_vec()), &["--type", "image/png"], png_bytes.to_vec()) {
-        println!("(clipboard: applied a {}-byte image from Windows)", png_bytes.len());
-    }
-}
 
 /// Locks this machine's session in response to Windows' own lock-both-
 /// machines double-tap (see `LockComboDetector`) — `omarchy-system-lock`
@@ -410,182 +143,33 @@ impl Drop for IdleInhibitor {
     }
 }
 
-/// Waits for the clipboard to change: `wl-paste --watch` runs a command on
-/// every change, so a line from that command is the signal, instead of
-/// spawning up to three `wl-paste` processes every half second to look.
-/// Falls back to polling every half second while it can't run, and tries
-/// to start it again now and then.
-struct ClipboardChanges {
-    watch: Option<(std::process::Child, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>)>,
-    last_try: std::time::Instant,
-    /// Just started, so its first line isn't a change.
-    starting: bool,
+/// Set by SIGTERM and SIGINT (the service being stopped or restarted, or
+/// Ctrl+C): the session hands control back to Windows, then it's over.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+fn stopping() -> bool {
+    STOPPING.load(Ordering::SeqCst)
 }
 
-impl ClipboardChanges {
-    const POLL: Duration = Duration::from_millis(500);
-    const RETRY: Duration = Duration::from_secs(30);
-
-    fn start() -> Self {
-        Self { watch: Self::spawn(), last_try: std::time::Instant::now(), starting: true }
+/// Ends the process on SIGTERM and SIGINT, but gives the session a moment
+/// to hand control back first.
+fn stop_on_signals() {
+    extern "C" fn on_signal(_: libc::c_int) {
+        STOPPING.store(true, Ordering::SeqCst);
     }
-
-    fn spawn() -> Option<(std::process::Child, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>)> {
-        use std::io::BufRead;
-        // `--watch` writes the new contents to the command's stdin, so the
-        // command has to read it all (or the copying app's write fails) and
-        // only then print the line that's the signal.
-        let mut child = Command::new("wl-paste")
-            .args(["--watch", "sh", "-c", "cat >/dev/null; echo"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let lines = std::io::BufReader::new(child.stdout.take()?).lines();
-        Some((child, lines))
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
     }
-
-    /// Waits until it's time to look at the clipboard. Whether something
-    /// says it changed; otherwise it may well be as it was.
-    fn wait(&mut self) -> bool {
-        if self.watch.is_none() && self.last_try.elapsed() >= Self::RETRY {
-            self.last_try = std::time::Instant::now();
-            self.watch = Self::spawn();
-            self.starting = true;
+    std::thread::spawn(|| {
+        while !stopping() {
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if let Some((child, lines)) = self.watch.as_mut() {
-            if let Some(Ok(_)) = lines.next() {
-                // The first line is for what's there when it starts.
-                return !std::mem::replace(&mut self.starting, false);
-            }
-            eprintln!("(clipboard: `wl-paste --watch` stopped, polling instead)");
-            let _ = child.kill();
-            let _ = child.wait();
-            self.watch = None;
-        }
-        std::thread::sleep(Self::POLL);
-        false
-    }
-}
-
-/// Omarchy -> Windows clipboard sync: looks at the Linux clipboard each
-/// time it changes (see `ClipboardChanges`) and forwards new local content
-/// into `clip_tx` for whichever connection is currently live to pick up and
-/// send. What's on the clipboard already at startup isn't sent.
-fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared) {
-    // What was last found there.
-    let mut last_read = read_local_clipboard();
-    if let Some(content) = last_read.clone() {
-        *shared.synced.lock().unwrap() = Synced::new(Some(content));
-    }
-    let mut changes = ClipboardChanges::start();
-    loop {
-        let changed = changes.wait();
-        let applied = shared.synced.lock().unwrap().applied();
-        let Some(content) = read_local_clipboard() else { continue };
-        // Polling finds the same thing over and over, also while something
-        // from Windows is about to replace it.
-        if !changed && last_read.as_ref() == Some(&content) {
-            continue;
-        }
-        {
-            let mut synced = shared.synced.lock().unwrap();
-            // Something from Windows replaced it while it was being read,
-            // which is a change of its own to look at.
-            if synced.applied() != applied {
-                continue;
-            }
-            last_read = Some(content.clone());
-            if !synced.is_new(content.clone()) {
-                continue;
-            }
-        }
-        shared.new_content();
-        let event = match content {
-            Content::File(path) => ClipboardEvent::File(path),
-            Content::Text(text) => ClipboardEvent::Text(text),
-            Content::Image(bytes) if bytes.len() < MAX_SMALL_PATH_SIZE => ClipboardEvent::Image(bytes),
-            Content::Image(bytes) => {
-                // Big-path: write to a fixed temp file (only ever one
-                // pending outbound image at a time) and let the existing
-                // file-transfer machinery serve it, tagged as an image
-                // rather than a real filename.
-                let dir = clipboard_files_dir();
-                let path = dir.join("outbound-image.png");
-                if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes)) {
-                    eprintln!("(clipboard: couldn't save a big image to send: {e})");
-                    continue;
-                }
-                ClipboardEvent::BigImage(path)
-            }
-        };
-        let _ = clip_tx.send(LocalCopy { at: SystemTime::now(), event });
-    }
-}
-
-/// What's on the clipboard now that could go to Windows: a file first (if a
-/// copy happens to offer both `text/uri-list` and `text/plain`), then text,
-/// as real MWB does, unless it's only a URL next to an image (see
-/// `text_wins_over_image`), then an image.
-fn read_local_clipboard() -> Option<Content> {
-    if let Some(path) = read_local_clipboard_uri_list().as_deref().and_then(parse_first_file_uri) {
-        return Some(Content::File(path));
-    }
-    let text = read_local_clipboard_text();
-    if !text.as_deref().is_some_and(text_wins_over_image)
-        && let Some(png) = read_local_clipboard_image()
-    {
-        return Some(Content::Image(png));
-    }
-    text.map(Content::Text)
-}
-
-/// Announces big-path content (a file or a big clipboard image) to the
-/// peer: the `Clipboard` beat, then — if we've learned the peer's machine
-/// ID from something it's sent us already — a follow-up `MachineSwitched`
-/// package addressed directly to it. Real MWB's own auto-pull is gated on
-/// `MachineSwitched`, not the beat alone (see PROTOCOL.md); without this
-/// follow-up, a real PowerToys install never actually connects to fetch
-/// what we've announced.
-///
-/// **Both packages need a genuinely fresh, never-before-used `Id`, not
-/// just one that's unique within this connection.** Windows' own receive
-/// dispatcher (`Receiver.PreProcess`) keeps a 50-slot ring buffer of
-/// recently-seen `Id` values that persists for the life of the Windows
-/// process, silently dropping (no log, no error, switch statement never
-/// runs) any repeat — every package type is subject to this *except*
-/// `ClipboardText`/`ClipboardImage`/`Handshake`/`HandshakeAck`, which are
-/// explicitly exempted. `Clipboard`/`MachineSwitched` are not exempted.
-/// Confirmed live: a per-connection counter starting at a fixed value
-/// resends the exact same `Id` on every reconnect, which Windows
-/// remembers forever (nothing else ever evicts those two slots since nothing
-/// else non-exempt is ever sent) — every attempt after the first was
-/// silently deduped this way. Random IDs make a repeat astronomically
-/// unlikely regardless of how many times this daemon restarts.
-fn announce_big_path(
-    stream: &mut TcpStream,
-    channel: &mut Channel,
-    magic_number: u32,
-    src_id: u32,
-    peer_machine_id: Option<u32>,
-) -> std::io::Result<()> {
-    let mut beat = build_clipboard_beat(rand::rng().random(), src_id);
-    channel.send_package(stream, magic_number, &mut beat)?;
-
-    if let Some(des_id) = peer_machine_id {
-        // Mirror the exact real sequence captured live from Windows'
-        // own Ctrl+Alt+F1-style switch: HideMouse immediately before
-        // MachineSwitched, both addressed to the newly-active machine —
-        // not just the isolated MachineSwitched case-block in source.
-        let mut hide = build_hide_mouse(rand::rng().random(), src_id, des_id);
-        channel.send_package(stream, magic_number, &mut hide)?;
-
-        let mut switched = build_machine_switched(rand::rng().random(), src_id, des_id);
-        channel.send_package(stream, magic_number, &mut switched)?;
-    } else {
-        eprintln!("(clipboard: haven't learned the peer's machine ID yet, skipping MachineSwitched — beat sent alone, may not trigger a real pull)");
-    }
-    Ok(())
+        // The main thread normally exits before this, but may be in the
+        // middle of connecting or waiting to reconnect.
+        std::thread::sleep(Duration::from_secs(1));
+        std::process::exit(0);
+    });
 }
 
 /// Announces this machine, once per connection (see Config::self_register).
@@ -602,13 +186,14 @@ fn announce_self(stream: &mut TcpStream, channel: &mut Channel, magic_number: u3
 }
 
 /// Runs one connection's lifecycle over an already-connected/accepted
-/// stream: prime, handshake, then receive forever until the socket errors or
-/// closes. Shared by both the outbound client connection (which injects
+/// stream: prime, handshake, then receive until the socket errors or
+/// closes, or the daemon is stopped. Shared by both the outbound client connection (which injects
 /// decoded Mouse/Keyboard into Wayland, `wl = Some(..)`) and the inbound
 /// listener side (which only completes the protocol so Windows sees a
 /// healthy reverse connection, `wl = None` — nothing it sends there needs
 /// forwarding anywhere). Returns (normally via `?`) on any I/O error so the
-/// caller can reconnect/re-accept.
+/// caller can reconnect/re-accept. `handshook` is set once the peer proves
+/// it has the key, i.e. it's a PC we can work with.
 ///
 /// `clipboard_rx` is only `Some` on the client role — outbound clipboard
 /// sync happens over the one connection real forwarding already runs over,
@@ -621,8 +206,9 @@ fn run_session(
     mut wl: Option<&mut WaylandInput>,
     role: &str,
     cfg: &Config,
-    clipboard_rx: Option<&Receiver<LocalCopy>>,
+    clipboard_rx: Option<(&Receiver<LocalCopy>, &Arc<Link>)>,
     shared: &ClipboardShared,
+    handshook: &mut bool,
 ) -> std::io::Result<()> {
     // A peer that vanished is noticed within about half a minute, on the
     // reverse leg as well as ours.
@@ -660,29 +246,67 @@ fn run_session(
     // Must stay unique across reconnects, not just within this connection
     // (see initial_package_id and build_clipboard_text_packages).
     let mut next_clip_id: u32 = initial_package_id();
-    let mut authenticated = false;
     // The idle inhibitor `keep_idle_off` holds, if any.
     let mut idle_inhibitor = IdleInhibitor::default();
     let mut ignored_before_handshake = false;
     let mut last_data = std::time::Instant::now();
+    let mut invalid_count = 0u32;
+    // Package types this loop ignores, logged once each, so new traffic
+    // from Windows shows up in the log instead of vanishing.
+    let mut unhandled_seen = std::collections::HashSet::new();
+    // The machine whose input this one is getting (from its mouse packages
+    // and MachineSwitched), until HideMouse: who to hand control back to
+    // when the daemon is stopped.
+    let mut controller: Option<u32> = None;
 
     loop {
+        // If the cursor is here, hand it back first (at the middle of the
+        // controlling PC's screen), or whoever is at that PC would be left
+        // without one.
+        if stopping() {
+            if wl.is_some()
+                && let Some(windows_id) = controller
+            {
+                let mut pkg = build_next_machine(next_clip_id, cfg.machine_id, windows_id, 32767, 32767, windows_id);
+                channel.send_package(&mut stream, magic_number, &mut pkg)?;
+                println!("[{role}] Handed control back to Windows.");
+                // Let it switch before the connection closes.
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            return Ok(());
+        }
         // Not before the handshake is done: what's copied here is only for
         // a PC that proved it has the key.
-        if authenticated && let Some(rx) = clipboard_rx {
+        if *handshook && let Some((rx, link)) = clipboard_rx {
             let mut latest = None;
             while let Ok(copy) = rx.try_recv() {
                 latest = Some(copy); // coalesce rapid successive changes to the last one
+            }
+            if latest.is_some() {
+                // Whatever an older copy still has waiting is stale now.
+                shared.copied();
             }
             if latest.as_ref().is_some_and(|c| too_old_to_send(c.at)) {
                 println!("[{role}] Not sending what was copied here while disconnected: that was a while ago.");
                 latest = None;
             }
-            match latest.map(|c| c.event) {
-                Some(ClipboardEvent::Text(text)) => {
-                    let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &RichText::plain(text.as_str()).encode().payload);
+            let peer = stream.peer_addr()?;
+            let copied_at = latest.as_ref().map(|c| c.at);
+            let mut event = latest.map(|c| c.event);
+            // A file copy the companion couldn't deliver: PowerToys then.
+            let mut powertoys_only = false;
+            if event.is_none()
+                && let Some(paths) = link.take_failed()
+            {
+                println!("[{role}] The companion couldn't take the copy, sending it the PowerToys way.");
+                event = Some(ClipboardEvent::Files(paths));
+                powertoys_only = true;
+            }
+            match event {
+                Some(ClipboardEvent::Text { payload, summary }) => {
+                    let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &payload);
                     channel.send_packages(&mut stream, magic_number, packages)?;
-                    println!("[{role}] Sent clipboard text ({} chars) to peer.", text.chars().count());
+                    println!("[{role}] Sent {summary} to peer.");
                 }
                 Some(ClipboardEvent::Image(png_bytes)) => {
                     let len = png_bytes.len();
@@ -690,20 +314,29 @@ fn run_session(
                     channel.send_packages(&mut stream, magic_number, packages)?;
                     println!("[{role}] Sent clipboard image ({len} bytes) to peer.");
                 }
-                Some(ClipboardEvent::File(path)) => {
-                    let name = path.display();
-                    *shared.pending_outbound.lock().unwrap() = Some(PendingOutbound::File(path.clone()));
-                    announce_big_path(&mut stream, &mut channel, magic_number, cfg.machine_id, *shared.peer_machine_id.lock().unwrap())?;
-                    println!(
-                        "[{role}] Announced file {name} to peer (served if/when it connects to pull it)."
-                    );
+                Some(ClipboardEvent::Files(paths)) if !powertoys_only && link.is_connected_to(peer) => {
+                    let at = copied_at.unwrap_or_else(std::time::SystemTime::now);
+                    link.send_copy(Copy { paths, number: shared.copied(), content: shared.latest_content(), at }, peer);
+                }
+                Some(ClipboardEvent::Files(paths)) => {
+                    let (files, skipped) = big_path::split_sendable(paths);
+                    for (path, reason) in &skipped {
+                        println!("[{role}] Not sending {} to Windows: {reason}.", path.display());
+                    }
+                    // Windows' clipboard takes one received file per copy.
+                    if let Some(first) = files.first() {
+                        if files.len() > 1 {
+                            println!("[{role}] {} files copied, only the first can be pasted on Windows without the companion app.", files.len());
+                        }
+                        shared.set_pending(big_path::file_item(first));
+                        big_path::announce_big(&mut stream, &mut channel, magic_number, cfg.machine_id, shared.peer_machine_id())?;
+                        println!("[{role}] Copied {}, announced to Windows.", first.display());
+                    }
                 }
                 Some(ClipboardEvent::BigImage(path)) => {
-                    *shared.pending_outbound.lock().unwrap() = Some(PendingOutbound::Image(path));
-                    announce_big_path(&mut stream, &mut channel, magic_number, cfg.machine_id, *shared.peer_machine_id.lock().unwrap())?;
-                    println!(
-                        "[{role}] Announced a big clipboard image to peer (served if/when it connects to pull it)."
-                    );
+                    shared.set_pending(big_path::image_item(&path));
+                    big_path::announce_big(&mut stream, &mut channel, magic_number, cfg.machine_id, shared.peer_machine_id())?;
+                    println!("[{role}] Announced a big clipboard image to Windows.");
                 }
                 None => {}
             }
@@ -727,11 +360,25 @@ fn run_session(
             channel.receive(&mut stream, &mut full[PACKAGE_SIZE..])?;
         }
         if !valid {
+            // A peer using a different security key looks exactly like this
+            // (on v0.102): the connection opens, but nothing it sends
+            // decrypts.
+            invalid_count += 1;
+            if invalid_count <= 3 {
+                let hex: String = full.iter().map(|b| format!("{b:02x}")).collect();
+                println!("[{role}] Undecryptable package #{invalid_count} (raw type {package_type}): {hex}");
+            }
+            if invalid_count == 5 {
+                println!("[{role}] The peer's packages don't decrypt with our security key. Has it changed in PowerToys?");
+                if role == "client" {
+                    config::write_status(false, "", "Peer's packets don't decrypt — check the security key");
+                }
+            }
             continue;
         }
         // Nothing but the handshake counts until the peer has answered our
         // challenge (or, on v0.103+, said who it is): a replayed or redirected stream must not inject input.
-        if !authenticated && !matches!(package_type, PACKAGE_TYPE_HANDSHAKE | PACKAGE_TYPE_HANDSHAKE_ACK) {
+        if !*handshook && !matches!(package_type, PACKAGE_TYPE_HANDSHAKE | PACKAGE_TYPE_HANDSHAKE_ACK) {
             if !ignored_before_handshake {
                 println!("[{role}] Ignoring packages until the peer answers the handshake challenge.");
                 ignored_before_handshake = true;
@@ -739,8 +386,10 @@ fn run_session(
             continue;
         }
         let src_id = unpack_u32_le(&full, 8);
-        if src_id != 0 && src_id != ID_ALL {
-            *shared.peer_machine_id.lock().unwrap() = Some(src_id);
+        // Not on a connection made to us: that can be another PC's, with the
+        // same key.
+        if clipboard_rx.is_some() {
+            shared.note_peer_machine_id(src_id);
         }
 
         match package_type {
@@ -748,10 +397,10 @@ fn run_session(
             // proven the key, and an ack would end the connection.
             PACKAGE_TYPE_HANDSHAKE if channel.peer_is_proven() => {
                 println!("[{role}] The peer identified itself.");
-                if !authenticated && cfg.self_register && role == "client" {
+                if !*handshook && cfg.self_register && role == "client" {
                     announce_self(&mut stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
                 }
-                authenticated = true;
+                *handshook = true;
                 if role == "client" {
                     let peer = String::from_utf8_lossy(&full[32..64]).trim_end().to_string();
                     config::write_status(true, &peer, "Connected");
@@ -768,10 +417,10 @@ fn run_session(
                 let m3 = unpack_u32_le(&full, 24);
                 let m4 = unpack_u32_le(&full, 28);
                 let matched = m1 == our_flipped[0] && m2 == our_flipped[1] && m3 == our_flipped[2] && m4 == our_flipped[3];
-                if matched && !authenticated && cfg.self_register && role == "client" {
+                if matched && !*handshook && cfg.self_register && role == "client" {
                     announce_self(&mut stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
                 }
-                authenticated |= matched;
+                *handshook |= matched;
                 println!("[{role}] HandshakeAck received, challenge match: {matched}");
                 if role == "client" {
                     let peer = String::from_utf8_lossy(&full[32..64]).trim_end().to_string();
@@ -784,6 +433,7 @@ fn run_session(
                 let y = unpack_u32_le(&full, 20);
                 let wheel = unpack_u32_le(&full, 24);
                 let flags = unpack_u32_le(&full, 28);
+                controller = Some(src_id);
                 // After a stall, absolute moves queue up: injecting each of
                 // them only replays the stall, so skip to the latest. Not one
                 // near a screen edge, where relative mode learns which side
@@ -824,10 +474,11 @@ fn run_session(
                 // Control left this machine: let go of the keys Windows left
                 // held, as real MWB does (`ReleaseAllKeys`). Mouse buttons
                 // stay held, as there: a release would drop a drag at the edge.
-                if unpack_u32_le(&full, 12) == cfg.machine_id
-                    && let Some(w) = wl.as_deref_mut()
-                {
-                    release_keys(w, &mut kb_state);
+                if unpack_u32_le(&full, 12) == cfg.machine_id {
+                    controller = None;
+                    if let Some(w) = wl.as_deref_mut() {
+                        release_keys(w, &mut kb_state);
+                    }
                 }
             }
             PACKAGE_TYPE_CLIPBOARD_TEXT | PACKAGE_TYPE_CLIPBOARD_IMAGE => {
@@ -839,15 +490,10 @@ fn run_session(
                 clipboard_kind = Some(package_type);
             }
             PACKAGE_TYPE_CLIPBOARD_DATA_END => {
-                let (bytes, kind) = (std::mem::take(&mut clipboard_buf), clipboard_kind);
-                let shared_for_put = shared.clone();
-                shared.put_if_latest(shared.new_content(), move || match kind {
-                    Some(PACKAGE_TYPE_CLIPBOARD_TEXT) => apply_incoming_clipboard_text(&bytes, &shared_for_put),
-                    Some(PACKAGE_TYPE_CLIPBOARD_IMAGE) => apply_incoming_clipboard_image(&bytes, &shared_for_put),
-                    _ => {}
-                });
-                clipboard_buf.clear();
-                clipboard_kind = None;
+                let bytes = std::mem::take(&mut clipboard_buf);
+                if let Some(kind) = clipboard_kind.take() {
+                    clipboard::apply_small(kind, bytes, shared);
+                }
             }
             PACKAGE_TYPE_CLIPBOARD => {
                 // The "beat" announcing a file is available (real MWB's
@@ -872,7 +518,7 @@ fn run_session(
                 let peer_addr = stream.peer_addr().ok();
                 let number = shared.new_content();
                 std::thread::spawn(move || {
-                    if let Err(e) = pull_file_from_windows(&cfg, peer_addr, &shared_for_pull, number) {
+                    if let Err(e) = clipboard::pull_from_windows(&cfg, peer_addr, &shared_for_pull, number) {
                         eprintln!("(clipboard: file pull failed: {e})");
                     }
                 });
@@ -890,187 +536,47 @@ fn run_session(
                     keep_idle_off(&mut idle_inhibitor);
                 }
             }
-            PACKAGE_TYPE_HELLO | PACKAGE_TYPE_BYEBYE | PACKAGE_TYPE_HEARTBEAT | PACKAGE_TYPE_MACHINE_SWITCHED => {}
-            _ => {}
-        }
-    }
-}
-
-/// Connects to Windows' *separate* clipboard-server socket (port 15100) to
-/// pull a file it just announced via a beat on the message server, and
-/// applies it to the local clipboard once fully received. See PROTOCOL.md's
-/// clipboard-sync section for the wire format this implements.
-fn pull_file_from_windows(cfg: &Config, peer_addr: Option<std::net::SocketAddr>, shared: &ClipboardShared, number: u64) -> std::io::Result<()> {
-    let mut stream = match peer_addr {
-        Some(addr) => {
-            let addr = with_port(addr, FILE_LISTEN_PORT);
-            println!("[file-pull] Connecting to {addr} (same address as the live message-server connection)...");
-            TcpStream::connect(addr)?
-        }
-        None => {
-            // Fallback if we somehow couldn't read the live connection's
-            // peer address — re-resolves the configured host, which risks
-            // the IPv4-vs-IPv6 mismatch documented above.
-            let addr = format!("{}:{FILE_LISTEN_PORT}", windows_clipboard_host(&cfg.windows_ip));
-            println!("[file-pull] Connecting to {addr} (fallback: re-resolved host)...");
-            TcpStream::connect(&addr)?
-        }
-    };
-    set_socket_timeouts(&stream);
-
-    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Client, Purpose::Clipboard)?;
-    println!("[file-pull] Primed.");
-
-    // We're pulling/receiving on this connection, so our handshake type is
-    // Clipboard (not ClipboardPush — that's Windows' side, since it's the
-    // one about to push the actual bytes). Unlike the message-server's
-    // Handshake/HandshakeAck, this handshake has no checksum/magic-number
-    // scheme at all — `Type` marshals as a full 4-byte little-endian int on
-    // the C# side (confirmed: `Id` sits at FieldOffset(sizeof(PackageType))
-    // == 4), so calling `finalize_send_buf` here would write checksum bytes
-    // into what Windows reads as the upper 24 bits of the *same* Type
-    // field, corrupting it into a value matching neither Clipboard nor
-    // ClipboardPush — confirmed live: this is exactly what was producing
-    // Windows' "Clipboard connection rejected: Unknown" toast. Send the
-    // raw handshake bytes unmodified.
-    let hs = build_clipboard_handshake(PACKAGE_TYPE_CLIPBOARD, cfg.machine_id, &cfg.machine_name);
-    let peer_hs = channel.clipboard_handshake(&mut stream, &hs, false)?;
-    println!("[file-pull] Peer handshake: type={} src={} name={:?}", peer_hs[0], unpack_u32_le(&peer_hs, 8), String::from_utf8_lossy(&peer_hs[32..64]).trim_end());
-
-    let mut header = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
-    channel.receive(&mut stream, &mut header)?;
-    println!("[file-pull] Read 1024-byte header.");
-    let Some((size, name)) = parse_file_header(&header) else {
-        eprintln!("[file-pull] Couldn't parse the file header, aborting.");
-        return Ok(());
-    };
-    // size==0 (real MWB stuffs an English error message into `name` on
-    // failure, e.g. an unsupported folder) and the 100MB cap are both
-    // "not a real file" cases, not something to write to disk.
-    if size == 0 || size > MAX_CLIPBOARD_FILE_SIZE {
-        eprintln!("[file-pull] Rejected: size={size} name={name:?} (likely a sender-side error, not a real file).");
-        return Ok(());
-    }
-
-    if name == BIG_PATH_IMAGE_NAME || name == BIG_PATH_TEXT_NAME {
-        let mut body = Vec::with_capacity(size);
-        channel.receive_body(&mut stream, size, &mut body)?;
-        println!("[file-pull] Received big clipboard {name} ({size} bytes) from Windows.");
-        let shared_for_put = shared.clone();
-        shared.put_if_latest(number, move || {
-            if name == BIG_PATH_IMAGE_NAME {
-                apply_incoming_clipboard_image(&body, &shared_for_put);
-            } else {
-                apply_incoming_clipboard_text(&body, &shared_for_put);
+            PACKAGE_TYPE_CLIPBOARD_ASK => {
+                // Windows wants the file or big image announced earlier. It
+                // comes on the client connection only, as on the Mac.
+                if unpack_u32_le(&full, 12) == cfg.machine_id && clipboard_rx.is_some() {
+                    let post_action = unpack_u32_le(&full, 16);
+                    println!("[{role}] Windows asked for what was copied here (post action {post_action}).");
+                    let (cfg, shared, peer_addr) = (cfg.clone(), shared.clone(), stream.peer_addr().ok());
+                    std::thread::spawn(move || {
+                        if let Err(e) = clipboard::push_to_windows(&cfg, peer_addr, post_action, &shared) {
+                            eprintln!("[big-send] Sending to Windows failed: {e}");
+                        }
+                    });
+                }
             }
-        });
-        return Ok(());
-    }
-
-    // A file goes straight to disk as it arrives, not through memory, into
-    // a folder of its own: another pull of the same name may be going on.
-    let safe_name = windows_basename(&name);
-    let copies = clipboard_files_dir().join("copies");
-    prune_old_copies(&copies);
-    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
-    let dir = copies.join(format!("{stamp}-{number}"));
-    std::fs::create_dir_all(&dir)?;
-    let dest = dir.join(safe_name);
-    let written = std::fs::File::create(&dest).and_then(|mut file| channel.receive_body(&mut stream, size, &mut file));
-    if let Err(e) = written {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(e);
-    }
-    println!("[file-pull] Received {safe_name:?} ({size} bytes) from Windows -> {}", dest.display());
-    let shared_for_put = shared.clone();
-    shared.put_if_latest(number, move || apply_incoming_clipboard_file(&dest, &shared_for_put));
-    Ok(())
-}
-
-/// Deletes received copies older than a day.
-fn prune_old_copies(copies: &Path) {
-    let Ok(entries) = std::fs::read_dir(copies) else { return };
-    for entry in entries.flatten() {
-        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if age.is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-/// Serves whichever file is currently pending (see `ClipboardShared`) to a
-/// peer that just connected to our clipboard-server listener (port 15100)
-/// to pull it — the mirror image of `pull_file_from_windows`. Whether real
-/// MWB actually initiates this connection at all is genuinely uncertain
-/// (see PROTOCOL.md): its own auto-pull is gated on a "machine switched"
-/// event this bridge's topology doesn't have an equivalent of.
-fn serve_file_to_peer(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option<PendingOutbound>>>) -> std::io::Result<()> {
-    let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Server, Purpose::Clipboard)?;
-
-    // We're about to push the actual bytes, so our handshake type is
-    // ClipboardPush, except that v0.103+ only takes a Clipboard as the answer
-    // to a pull. No finalize_send_buf here — see the comment in
-    // pull_file_from_windows on why this handshake has no checksum scheme.
-    let answer = if channel.peer_is_proven() { PACKAGE_TYPE_CLIPBOARD } else { PACKAGE_TYPE_CLIPBOARD_PUSH };
-    let hs = build_clipboard_handshake(answer, cfg.machine_id, &cfg.machine_name);
-    channel.clipboard_handshake(&mut stream, &hs, true)?;
-
-    let current = pending.lock().unwrap().clone();
-    let Some(outbound) = current else {
-        println!("[file-serve] Peer connected but nothing is currently pending — sending an empty/error header.");
-        let header = build_file_header(0, "Nothing currently available");
-        channel.send(&mut stream, &header)?;
-        return Ok(());
-    };
-
-    let (path, name) = match &outbound {
-        PendingOutbound::File(path) => {
-            // Behind a `/`, so a name starting with "image" or "text"
-            // isn't taken for clipboard data (see `file_header_name`).
-            let name = file_header_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".to_string()));
-            (path.clone(), name)
-        }
-        PendingOutbound::Image(path) => (path.clone(), BIG_PATH_IMAGE_NAME.to_string()),
-    };
-    // Streamed from disk, so a big file never sits in memory whole.
-    let mut file = std::fs::File::open(&path)?;
-    let size = file.metadata()?.len() as usize;
-    let header = build_file_header(size, &name);
-    channel.send(&mut stream, &header)?;
-    channel.send_body(&mut stream, &mut std::io::BufReader::new(&mut file), size)?;
-    println!("[file-serve] Sent {name:?} ({size} bytes) to peer.");
-    Ok(())
-}
-
-/// Listens on the clipboard-server port (15100) for Windows connecting in
-/// to pull whatever's pending (a file or a big clipboard image). Mirrors
-/// `run_server_listener`'s shape.
-fn run_file_server_listener(cfg: Config, pending: Arc<Mutex<Option<PendingOutbound>>>) {
-    let listener = match TcpListener::bind(("0.0.0.0", FILE_LISTEN_PORT)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("[file-serve] Failed to bind :{FILE_LISTEN_PORT}: {e}");
-            return;
-        }
-    };
-    println!("[file-serve] Listening on :{FILE_LISTEN_PORT} for file pulls.");
-
-    for conn in listener.incoming() {
-        match conn {
-            Ok(stream) => {
-                println!("[file-serve] Accepted connection from {:?}", stream.peer_addr());
-                set_socket_timeouts(&stream);
-                let cfg = cfg.clone();
-                let pending = pending.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = serve_file_to_peer(stream, &cfg, &pending) {
-                        eprintln!("[file-serve] Session ended: {e}");
-                    }
-                });
+            PACKAGE_TYPE_MACHINE_SWITCHED => {
+                if unpack_u32_le(&full, 12) == cfg.machine_id {
+                    controller = Some(src_id);
+                }
             }
-            Err(e) => eprintln!("[file-serve] Accept error: {e}"),
+            PACKAGE_TYPE_HELLO | PACKAGE_TYPE_BYEBYE | PACKAGE_TYPE_HEARTBEAT => {}
+            _ => {
+                if unhandled_seen.insert(package_type) {
+                    println!("[{role}] (first package of unhandled type {package_type}, src {src_id}, des {})", unpack_u32_le(&full, 12));
+                }
+            }
         }
     }
+}
+
+/// Connects to `host:port`, trying each of its addresses for a few seconds:
+/// one that doesn't answer (a PC that's asleep) takes Linux two minutes to
+/// give up on by itself, with other PCs waiting for their turn.
+fn connect(windows: &str) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::other(format!("{windows} has no address"));
+    for addr in windows.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// Outbound leg: connects to Windows' message server and injects decoded
@@ -1084,14 +590,15 @@ fn run_file_server_listener(cfg: Config, pending: Arc<Mutex<Option<PendingOutbou
 fn run_client(
     cfg: &Config,
     wl: &mut WaylandInput,
-    clipboard_rx: &Receiver<LocalCopy>,
+    clipboard_rx: (&Receiver<LocalCopy>, &Arc<Link>),
     shared: &ClipboardShared,
     current_stream: &Arc<Mutex<Option<TcpStream>>>,
+    handshook: &mut bool,
     connected: &mut Option<std::time::Instant>,
 ) -> std::io::Result<()> {
     println!("Connecting to {}...", cfg.windows_ip);
     config::write_status(false, "", "Connecting...");
-    let stream = TcpStream::connect(&cfg.windows_ip)?;
+    let stream = connect(&cfg.windows_ip)?;
     *connected = Some(std::time::Instant::now());
     set_socket_timeouts(&stream);
     // Input replies go one package at a time; don't let Nagle hold one back
@@ -1100,7 +607,7 @@ fn run_client(
     if let Ok(clone) = stream.try_clone() {
         *current_stream.lock().unwrap() = Some(clone);
     }
-    let result = run_session(stream, Some(&mut *wl), "client", cfg, Some(clipboard_rx), shared);
+    let result = run_session(stream, Some(&mut *wl), "client", cfg, Some(clipboard_rx), shared, handshook);
     *current_stream.lock().unwrap() = None;
     // Anything still held when the connection dropped would stay down.
     wl.release_everything();
@@ -1170,7 +677,7 @@ fn run_resume_watcher(current_stream: Arc<Mutex<Option<TcpStream>>>) {
 /// reverse half of the pair it expects between two machines). Runs forever
 /// in its own thread; each accepted connection gets its own thread since
 /// nothing here touches the single-threaded Wayland event queue.
-fn run_server_listener(cfg: Config, shared: ClipboardShared) {
+fn run_server_listener(active: Arc<Mutex<Config>>, shared: ClipboardShared) {
     let listener = match TcpListener::bind(("0.0.0.0", LISTEN_PORT)) {
         Ok(l) => l,
         Err(e) => {
@@ -1185,10 +692,11 @@ fn run_server_listener(cfg: Config, shared: ClipboardShared) {
             Ok(stream) => {
                 println!("[server] Accepted connection from {:?}", stream.peer_addr());
                 set_socket_timeouts(&stream);
-                let cfg = cfg.clone();
+                // The PC we're currently connected to (its security key).
+                let cfg = active.lock().unwrap().clone();
                 let shared = shared.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = run_session(stream, None, "server", &cfg, None, &shared) {
+                    if let Err(e) = run_session(stream, None, "server", &cfg, None, &shared, &mut false) {
                         eprintln!("[server] Session ended: {e}");
                     }
                 });
@@ -1199,6 +707,7 @@ fn run_server_listener(cfg: Config, shared: ClipboardShared) {
 }
 
 fn main() {
+    stop_on_signals();
     let cfg = loop {
         if let Some(cfg) = config::load_config() {
             break cfg;
@@ -1222,19 +731,22 @@ fn main() {
     let clipboard_shared = ClipboardShared::new();
     let (clip_tx, clip_rx) = mpsc::channel::<LocalCopy>();
 
+    // Every Windows PC this machine can be controlled from; `active` is the
+    // one currently connected to (or last tried), which the listeners below
+    // answer with.
+    let pcs = cfg.per_windows_pc();
+    let active = Arc::new(Mutex::new(pcs[0].clone()));
     {
-        let cfg = cfg.clone();
-        let shared = clipboard_shared.clone();
-        std::thread::spawn(move || run_server_listener(cfg, shared));
+        let (active, shared) = (active.clone(), clipboard_shared.clone());
+        std::thread::spawn(move || run_server_listener(active, shared));
     }
     {
-        let cfg = cfg.clone();
-        let pending = clipboard_shared.pending_outbound.clone();
-        std::thread::spawn(move || run_file_server_listener(cfg, pending));
+        let (active, shared) = (active.clone(), clipboard_shared.clone());
+        std::thread::spawn(move || clipboard::run_file_server_listener(active, shared));
     }
     {
         let shared = clipboard_shared.clone();
-        std::thread::spawn(move || run_clipboard_watcher(clip_tx, shared));
+        std::thread::spawn(move || clipboard::run_clipboard_watcher(clip_tx, shared));
     }
 
     let current_stream: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
@@ -1243,27 +755,35 @@ fn main() {
         std::thread::spawn(move || run_resume_watcher(current_stream));
     }
 
+    let link = {
+        let current_stream = current_stream.clone();
+        let peer = move || current_stream.lock().unwrap().as_ref().and_then(|s| s.peer_addr().ok());
+        Link::start(active.clone(), clipboard_shared.clone(), Box::new(peer))
+    };
+
+    let mut i = 0;
     let mut delay = RECONNECT_FIRST;
     loop {
+        let pc = &pcs[i];
+        *active.lock().unwrap() = pc.clone();
+        let mut handshook = false;
         let mut connected = None;
-        let result = run_client(&cfg, &mut wl, &clip_rx, &clipboard_shared, &current_stream, &mut connected);
+        let result = run_client(pc, &mut wl, (&clip_rx, &link), &clipboard_shared, &current_stream, &mut handshook, &mut connected);
+        if stopping() {
+            config::write_status(false, "", "Stopped");
+            return;
+        }
         // A connection that worked for a while (cut by suspend or Windows
         // restarting its side) is retried at once; failing attempts back off.
-        // Timed from when it connected: a connect that hangs for minutes
-        // on an unreachable PC isn't a connection that worked.
-        let worked = connected.is_some_and(|at: std::time::Instant| at.elapsed() >= RECONNECT_WORKED);
-        delay = if worked { RECONNECT_FIRST } else { (delay * 2).min(RECONNECT_MAX) };
+        // Timed from when it connected: trying addresses that time out first
+        // isn't a connection that worked.
+        let worked = handshook && connected.is_some_and(|at: std::time::Instant| at.elapsed() >= RECONNECT_WORKED);
+        delay = next_delay(delay, worked);
         if let Err(e) = result {
-            eprintln!("Connection ended: {e}. Reconnecting in {} ms...", delay.as_millis());
+            eprintln!("Connection to {} ended: {e}. Reconnecting in {} ms...", pc.windows_ip, delay.as_millis());
             config::write_status(false, "", &format!("Disconnected: {e}. Reconnecting..."));
         }
+        i = next_pc(i, pcs.len(), handshook);
         std::thread::sleep(delay);
     }
 }
-
-// How long to wait before reconnecting: RECONNECT_FIRST after a connection
-// that lasted RECONNECT_WORKED, then doubling up to RECONNECT_MAX while
-// attempts keep failing.
-const RECONNECT_FIRST: Duration = Duration::from_millis(250);
-const RECONNECT_MAX: Duration = Duration::from_secs(4);
-const RECONNECT_WORKED: Duration = Duration::from_secs(5);

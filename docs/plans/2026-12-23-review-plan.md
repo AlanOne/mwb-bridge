@@ -80,7 +80,14 @@ body, Excel's borders, and unreadable content from Windows only being logged.
 
 ## Batch 5: Linux catch-up
 
-- [ ] `ClipboardAsk`, several PCs, diagnostics, handing control back, and
+Its review also found, fixed too: a file copied while moving between PCs
+going to the last PC's companion (on the Mac as well), another PC's
+connection changing which machine the bridge thinks it talks to, a log line
+every few seconds with an older companion, input waiting for a long list of
+files to be sent, and names too long for the disk.
+
+- [x] `ClipboardAsk`, several PCs, diagnostics, handing control back, and
       a companion client for file copies. Drag-and-drop on Wayland stays a
-      separate project. The build can only be type-checked and unit-tested
-      from here.
+      separate project. Tested in a container against a stand-in for Windows
+      (`daemon/linux/live-test/run.sh`), not yet on the Omarchy machine or
+      with a real PC.

@@ -118,13 +118,24 @@ Check(Transfers.ProgressLine(new[] { (false, 512L, 3L << 20, secs(2)) }, "alan-m
 Check(Transfers.ProgressLine(new[] { (false, 1L, 2L, secs(2)), (true, 1L, 2L, secs(5)) }, "W")?.Line == "2 transfers with W: 1 KB of 1 KB (50%)", "several transfers are summed");
 Check(Transfers.FormatSize(3L << 30) == "3.0 GB" && Transfers.Percent(0, 0) == 0 && Transfers.Percent(200, 100) == 100, "sizes and percentages at the edges");
 var aborted = false;
-var running = Transfers.Begin(1, false, 100, () => aborted = true)!;
+var running = Transfers.Begin(1, false, 100, () => aborted = true, "mac")!;
 running.Add(40);
 Check(Transfers.Snapshot().Single().Done == 40, "a running transfer reports its bytes");
 Check(Transfers.Cancel(1) && aborted && running.Cancelled, "a cancel cuts a running transfer");
 Transfers.End(running);
 Check(Transfers.Snapshot().Length == 0, "an ended transfer is gone");
-Check(!Transfers.Cancel(2) && Transfers.Begin(2, true, 1, () => { }) == null && Transfers.Begin(3, true, 1, () => { }) != null, "a transfer cancelled before it starts is refused");
+Check(!Transfers.Cancel(2) && Transfers.Begin(2, true, 1, () => { }, "mac") == null && Transfers.Begin(3, true, 1, () => { }, "mac") != null, "a transfer cancelled before it starts is refused");
+// Files copied on Windows go to every bridge under one id.
+var cutMac = false;
+var cutLinux = false;
+var toMac = Transfers.Begin(4, true, 1, () => cutMac = true, "mac")!;
+var toLinux = Transfers.Begin(4, true, 1, () => cutLinux = true, "omarchy")!;
+Check(Transfers.Cancel(4, "Mac") && cutMac && !cutLinux && !toLinux.Cancelled, "a bridge's cancel only stops its own transfer");
+Check(Transfers.Begin(4, true, 1, () => { }, "mac") == null, "and refuses another try by it");
+Transfers.End(toMac);
+Check(Transfers.Snapshot().Contains(toLinux), "one ending leaves the other's alone");
+Check(Transfers.Cancel(4) && cutLinux, "a cancel here stops all of them");
+Transfers.End(toLinux);
 
 // Setup check: the bridge has to be in both of PowerToys' lists.
 System.Text.Json.JsonElement Props(string json) => System.Text.Json.JsonDocument.Parse(json).RootElement;

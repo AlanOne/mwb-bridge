@@ -454,7 +454,7 @@ here since nothing this size fits the small path anyway.
 
 ### Both directions, and how the reverse one avoids echo loops
 
-Outbound (Omarchy -> Windows): `run_clipboard_watcher` (`daemon.rs`) looks
+Outbound (Omarchy -> Windows): `run_clipboard_watcher` (`linux/src/clipboard.rs`) looks
 at the clipboard each time `wl-paste --watch` reports a change (its command,
 `sh -c 'cat >/dev/null; echo'`, has to drain the contents `--watch` pipes to
 it, or the copying app's write fails), falling back to polling every 500ms
@@ -548,14 +548,15 @@ via the big path as real image bytes on the clipboard, not a stray file.
 
 ### Big path (file transfer): what's implemented, and two real bugs found live
 
-**Outbound (to Windows) never triggers a pull, on either platform.**
+**Outbound (to Windows) never triggers a pull, on either platform**
+(solved, see the end of this paragraph)**.**
 Reproduced independently from the macOS build on 2026-09-29: two big-path
 image announcements (beat, then `HideMouse` + `MachineSwitched`), zero
 connections from Windows to port 15100. Since a different OS and network
 stack hit the identical wall, the cause is almost certainly on the Windows
 side (some precondition in real MWB's pull logic this bridge doesn't meet),
 not anything Linux-specific. (Solved since: Windows asks us to push
-instead, see the ClipboardAsk section. The macOS build now sends a big
+instead, see the ClipboardAsk section, and both builds do. The macOS build now sends a big
 image as a downscaled small-path copy at once, then offers the full-size
 PNG over the big path, which replaces it when Windows fetches it.)
 
@@ -570,8 +571,8 @@ exchanges are plain and replicable, as the macOS build shows. Folders aren't
 supported either (real MWB itself refuses them, telling the user to zip
 first), and only one file at a time (real MWB's own transfer code only
 ever handles a single `LastDragDropFile`, never a multi-file selection —
-this repo's own `parse_first_file_uri` matches that by only ever looking
-at the first line of a `text/uri-list`).
+without the companion the bridges match that by sending the first file they
+can).
 
 **Clipboard-server handshake, in full** (v0.102; v0.103+ adds end markers,
 see its encryption section): same AES/priming-block scheme as the message server, on its own fresh connection with its own fresh
@@ -599,7 +600,7 @@ only recognizes `/` as a separator on Linux — `Path::new(windows_path)
 .file_name()` returns the *entire* backslash-laden string as one
 component, confirmed live (a received file landed named literally the
 full Windows path). Split on both `/` and `\` manually instead
-(`windows_basename` in `daemon.rs`) rather than relying on `Path`.
+(`safe_file_name` in `protocol/src/big_path.rs`) rather than relying on `Path`.
 
 **Names Windows takes for clipboard data.** Windows' receiver
 (`Clipboard.cs`'s `ReceiveAndProcessClipboardDataCore`) treats any header
@@ -644,7 +645,13 @@ bug), but a real correctness issue in its own right: worth eliminating
 the possibility of the two connections looking like different peers to
 Windows.
 
-### The reverse direction (Omarchy -> Windows): a real, thorough attempt, still unresolved
+### The reverse direction (Omarchy -> Windows): the first attempt
+
+**Solved since: Windows doesn't pull, it sends a `ClipboardAsk` and waits
+for a push, see that section below.** This is the investigation from before
+that was known, kept for what it ruled out. The code no longer sends the
+`HideMouse` described here, only the beat and the `MachineSwitched`
+(`announce_big`).
 
 The first live test confirmed real MWB's file auto-pull is gated on
 receiving a `MachineSwitched` package (Type=77), not the `Clipboard` beat
@@ -686,7 +693,7 @@ got ruled out one at a time:
   still never connects to this repo's file-server listener (port 15100)
   to pull anything, tested repeatedly with fresh content each time.
 
-**Root cause not found.** The most likely remaining explanation is some
+**Root cause not found at the time.** The most likely explanation then was some
 form of connection-identity bookkeeping this repo's two-connection
 topology doesn't satisfy the same way a real MWB-to-MWB pair would (e.g.
 `SocketStuff.TcpSockets`-style per-machine socket tracking, mentioned
@@ -694,11 +701,8 @@ elsewhere in this doc for the file-transfer handshake's `IsConnectedTo`
 check, possibly mattering again here in a way not visible from the
 isolated `MachineSwitched` case-block alone) — but this wasn't confirmed,
 just the most plausible remaining candidate after ruling out everything
-that was checked. Documented here as a genuinely investigated, unresolved
-limitation. The sending code (beat + `HideMouse` + `MachineSwitched`) is
-left in place since it's verified correct and harmless, in case a future
-PowerToys version, a different network topology, or something not yet
-understood makes it work.
+that was checked. It was close: Windows does check that socket
+(`IsConnectedByAClientSocketTo`), and asks for a push when it isn't there.
 
 ### Awake (Type=21)
 
@@ -717,7 +721,7 @@ inhibitor for 90 seconds (hypridle honors those), unless hyprlock is
 running. Neither moves the pointer: a jiggle would fight relative mode's
 tracked cursor and a drag held across a switch.
 
-### ClipboardAsk: the likely missing piece in the reverse direction
+### ClipboardAsk: how files and big images get to Windows
 
 Found 2026-11-23 by reading the PowerToys source again (`main`, after
 v0.102): real MWB's pull, `Clipboard.ConnectAndGetData`, first checks
@@ -736,9 +740,10 @@ builds used to drop Type=78 silently in the receive loop's catch-all, which
 fits every observation above: correct beats and `MachineSwitched`, and
 never a connection. **Confirmed live 2026-11-23:** a Finder file dragged to
 Windows drew a `ClipboardAsk` with `PostAction` 1 (Desktop) about a second
-after the drop, and the pushed file arrived. The macOS build answers it
-(`push_to_windows`); copy/paste and big images haven't been retried with it
-yet. The Windows receiver stops at
+after the drop, and the pushed file arrived. Both builds answer it
+(`push_to_windows`, on `protocol/src/big_path.rs`): on the Mac Windows has
+been seen fetching big images this way too, Linux is only tested against a
+stand-in so far. The Windows receiver stops at
 the header's size, needing the 1..=32 bytes of zero padding real MWB
 always sends after the body (`push_padding_len`) or the socket closing
 (v0.102; v0.103+ needs the end marker instead).
@@ -823,11 +828,17 @@ TCP 15102 on the PC its MWB connection goes to, with MWB's own v0.102
 encryption and the same key. Frames are a 16-byte header (type u32,
 reserved u32, length u64, little-endian) plus the payload zero-padded to 16
 bytes. The first frame is `HELLO` (JSON `{"role", "name", "op"?, "id"?,
-"version"}`); `version` is `PROTOCOL_VERSION` (3; missing before it
+"version"}`); `version` is `PROTOCOL_VERSION` (4; missing before it
 existed) and the companion logs a mismatch. It closes a connection that sends no
 `HELLO` within 10s, keeps the control connection alive with TCP keepalive
 (15s, 5s, 3 probes) and gives up on a data connection that stalls for 30s.
-One long-lived control connection carries `ACTIVE` (2), `INACTIVE` (3,
+There's one control connection, a new one replaces the last. A bridge that
+only copies files (Linux) connects with the role `copies` instead, any
+number of them next to the control one: it carries `CLIPBOARD_TO_WINDOWS`
+(8), `CLIPBOARD_TO_MAC` (6) and `CANCEL`, nothing about drags. A companion
+from before that role hangs up on it. Files copied on Windows are offered
+to every connected bridge, and a cancel concerns only the bridge it came
+from or goes to. The one long-lived control connection carries `ACTIVE` (2), `INACTIVE` (3,
 `{"drag_over", "button_held", "let_go"}`), `OFFER_TO_WINDOWS` (4) from the bridge,
 `OFFER_TO_MAC` (5) from the companion, and `CANCEL` (7, `{"id"}`) either
 way. Since version 4 `CANCEL` stops that offer's transfer: the side that

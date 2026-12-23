@@ -69,11 +69,11 @@ pub struct Config {
     // straight to it, so the cursor doesn't detour through Windows.
     #[serde(default)]
     pub neighbors: HashMap<String, u32>,
-    // macOS only: more Windows PCs this machine can be controlled from (e.g.
+    // More Windows PCs this machine can be controlled from (e.g.
     // one at home, one at the office), each with its own PowerToys security
     // key. The bridge connects to whichever one it can reach, trying
     // `windows_ip` first. This machine needs the same `machine_name` in every
-    // PC's MWB layout. Ignored on Linux.
+    // PC's MWB layout.
     #[serde(default)]
     pub other_windows_pcs: Vec<WindowsPc>,
     // Off by default. When on, the bridge announces itself to Windows after

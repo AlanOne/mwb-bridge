@@ -162,14 +162,19 @@ sealed class TrayContext : ApplicationContext
         });
     }
 
-    string TrayText() => _bridge == null ? "MWB Bridge Companion: waiting" : $"MWB Bridge Companion: {_bridge}";
+    string TrayText()
+    {
+        var text = $"MWB Bridge Companion: {_bridge ?? "waiting"}";
+        return text.Length > 127 ? text[..127] : text; // Windows' limit
+    }
 
     /// The running transfers' line and "Cancel transfer" in the menu, their
     /// percentage as the tray icon (as the Mac shows it next to its menu bar
     /// icon), and in the tooltip.
     void ShowProgress()
     {
-        var progress = Transfers.ProgressLine(_bridge ?? "the bridge");
+        var peers = Transfers.Snapshot().Select(t => t.Peer).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var progress = Transfers.ProgressLine(peers.Length == 1 ? peers[0] : _bridge ?? "the bridge");
         var shown = progress != null;
         if (progress is var (line, pct))
         {

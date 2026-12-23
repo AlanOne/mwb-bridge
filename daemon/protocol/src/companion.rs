@@ -79,7 +79,11 @@ pub const MAX_FRAME: u64 = 32 << 20;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
-    /// "control" or "data".
+    /// "control", "copies" or "data". The companion carries drags for one
+    /// bridge at a time, on its "control" connection: a new one replaces the
+    /// last. A bridge that only does file copies connects as "copies", with
+    /// just CLIPBOARD_TO_WINDOWS, CLIPBOARD_TO_MAC and CANCEL on it, next to
+    /// the others. (A companion from before 2026-12-23 hangs up on that.)
     pub role: String,
     pub name: String,
     /// Data connections: "get" (companion sends the offer's files) or "put"
@@ -96,6 +100,10 @@ pub struct Hello {
 impl Hello {
     pub fn control(name: &str) -> Self {
         Self { role: "control".into(), name: name.into(), op: None, id: None, version: PROTOCOL_VERSION }
+    }
+
+    pub fn copies(name: &str) -> Self {
+        Self { role: "copies".into(), ..Self::control(name) }
     }
 
     pub fn data(name: &str, op: &str, id: u64) -> Self {
@@ -218,11 +226,11 @@ impl<S: Read> FrameReader<S> {
         Ok((frame_type, body))
     }
 
-    /// Reads one frame, which must be of `expected` type, as JSON.
     pub fn get_ref(&self) -> &S {
         &self.stream
     }
 
+    /// Reads one frame, which must be of `expected` type, as JSON.
     pub fn read_json<T: for<'de> Deserialize<'de>>(&mut self, expected: u32) -> std::io::Result<T> {
         let (frame_type, body) = self.read_frame()?;
         if frame_type != expected {
