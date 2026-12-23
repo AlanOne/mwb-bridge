@@ -603,8 +603,9 @@ mod tests {
                 let mut channel = Channel::open(&mut mac, KEY, Role::Client, Purpose::Clipboard).unwrap();
                 channel.clipboard_handshake(&mut mac, &hs, false).unwrap();
                 let mut got = Vec::new();
-                pc.join().unwrap();
+                // Read before joining: a big body overfills the socket buffers.
                 channel.receive_body(&mut mac, size, &mut got).unwrap();
+                pc.join().unwrap();
                 assert!(got == data(size), "{size} bytes from Windows");
             }
         }
