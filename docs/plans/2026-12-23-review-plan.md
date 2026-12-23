@@ -58,9 +58,16 @@ Windows, and `wl-paste` waiting forever for a frozen app on Linux.
 
 ## Batch 3: Mac features
 
-- [ ] A notification when a transfer fails.
-- [ ] Configurable terminal apps, and apps where Windows-style keys are off.
-- [ ] Pausing clipboard sync from the menu.
+Its review also found, fixed too: a pause that didn't stop file copies
+already on their way, problems with copies only meant for the Mac itself
+being shown (they now wait until control goes over), one wrong type in an
+app list keeping the whole config from loading, Windows' reasons for not
+sending something being dropped, unreadable files arriving empty, and the
+companion not hearing that the bridge's connection dropped mid-drag.
+
+- [x] A notification when a transfer fails.
+- [x] Configurable terminal apps, and apps where Windows-style keys are off.
+- [x] Pausing clipboard sync from the menu.
 
 ## Batch 4: formatted text
 

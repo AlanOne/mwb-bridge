@@ -208,26 +208,22 @@ impl CgInput {
     }
 
     fn modifier_keycode(&self, evdev: u32) -> Option<u16> {
-        if windows_keys::enabled() {
-            match evdev {
-                windows_keys::EV_LEFTCTRL if self.ctrl_as_command => return Some(windows_keys::VK_COMMAND),
-                windows_keys::EV_RIGHTCTRL if self.ctrl_as_command => return Some(windows_keys::VK_RIGHT_COMMAND),
-                windows_keys::EV_LEFTMETA if self.win_as_control => return Some(windows_keys::VK_CONTROL),
-                windows_keys::EV_RIGHTMETA if self.win_as_control => return Some(windows_keys::VK_RIGHT_CONTROL),
-                _ => {}
-            }
+        match evdev {
+            windows_keys::EV_LEFTCTRL if self.ctrl_as_command => Some(windows_keys::VK_COMMAND),
+            windows_keys::EV_RIGHTCTRL if self.ctrl_as_command => Some(windows_keys::VK_RIGHT_COMMAND),
+            windows_keys::EV_LEFTMETA if self.win_as_control => Some(windows_keys::VK_CONTROL),
+            windows_keys::EV_RIGHTMETA if self.win_as_control => Some(windows_keys::VK_RIGHT_CONTROL),
+            _ => evdev_to_cgkeycode(evdev),
         }
-        evdev_to_cgkeycode(evdev)
     }
 
     fn flags_for(&self, state: ModifierState) -> CGEventFlags {
-        let swap = windows_keys::enabled();
         let mut flags = CGEventFlags::CGEventFlagNull;
         if state.shift {
             flags |= CGEventFlags::CGEventFlagShift;
         }
         if state.ctrl {
-            flags |= if swap && self.ctrl_as_command {
+            flags |= if self.ctrl_as_command {
                 CGEventFlags::CGEventFlagCommand
             } else {
                 CGEventFlags::CGEventFlagControl
@@ -253,7 +249,7 @@ impl CgInput {
             flags |= CGEventFlags::from_bits_retain(0x40);
         }
         if state.super_ {
-            flags |= if swap && self.win_as_control {
+            flags |= if self.win_as_control {
                 CGEventFlags::CGEventFlagControl
             } else {
                 CGEventFlags::CGEventFlagCommand
@@ -290,7 +286,8 @@ impl CgInput {
             self.posted_modifiers.remove(&evdev).or_else(|| self.modifier_keycode(evdev))
         };
         if pressed {
-            self.win_tapped = is_win;
+            // Asked for just now by `modifiers`, so this doesn't look it up.
+            self.win_tapped = is_win && windows_keys::enabled() && windows_keys::focused_app() != AppKind::Off;
         }
         // Alt let go: close the Command+Tab switcher on the app it's showing.
         if !pressed && is_alt && self.app_switch_open {
@@ -385,8 +382,9 @@ impl CgInput {
         for media_key in std::mem::take(&mut self.held_media) {
             post_media_key(media_key, false);
         }
-        self.ctrl_as_command = true;
-        self.win_as_control = true;
+        // Decided anew at the next press, see `modifiers`.
+        self.ctrl_as_command = windows_keys::enabled();
+        self.win_as_control = windows_keys::enabled();
     }
 
     /// Where the cursor is, in Quartz global coordinates.
@@ -750,16 +748,16 @@ impl InputSink for CgInput {
     /// always produce digits regardless of any flag.
     ///
     /// With Windows-style keys on, this is also where Ctrl/Win decide whether
-    /// they swap: at the moment each goes down, based on whether a terminal
-    /// has focus.
+    /// they swap: at the moment each goes down, based on which app has focus
+    /// (not in terminals, nor where Windows-style keys are off).
     fn modifiers(&mut self, state: ModifierState, _numlock: bool) {
-        if windows_keys::enabled() {
-            if state.ctrl && !self.mods.ctrl {
-                self.ctrl_as_command = windows_keys::focused_app() != AppKind::Terminal;
-            }
-            if state.super_ && !self.mods.super_ {
-                self.win_as_control = windows_keys::focused_app() != AppKind::Terminal;
-            }
+        // Kept until the key is let go, even if the menu's switch changes.
+        let swaps = || windows_keys::enabled() && windows_keys::focused_app().swaps_ctrl_and_win();
+        if state.ctrl && !self.mods.ctrl {
+            self.ctrl_as_command = swaps();
+        }
+        if state.super_ && !self.mods.super_ {
+            self.win_as_control = swaps();
         }
         self.mods = state;
         self.flags = self.flags_for(state);

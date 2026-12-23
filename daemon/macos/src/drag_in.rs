@@ -70,6 +70,7 @@ impl Fetch {
 
     /// The fetching thread is done, one way or the other.
     pub fn finished(&self, result: std::io::Result<Vec<PathBuf>>) {
+        let cancelled = result.as_ref().is_err_and(mwb_protocol::companion::is_cancelled);
         let outcome = result.map_err(|e| e.to_string());
         let after = {
             let mut state = self.state.lock().unwrap();
@@ -77,6 +78,12 @@ impl Fetch {
             state.after
         };
         self.done.notify_all();
+        if let Err(e) = &outcome
+            && !cancelled
+            && after != Some(After::Discard)
+        {
+            crate::notify::problem("Drag from Windows failed", &format!("Couldn't get the files: {e}"));
+        }
         if let Some(after) = after {
             self.apply(after, &outcome);
         }
@@ -140,12 +147,19 @@ impl Fetch {
                 }
             }
             After::SaveToDropFolder => {
-                let mut saved = Vec::new();
+                let (mut saved, mut failed, mut why) = (Vec::new(), Vec::new(), String::new());
                 for path in paths {
                     match save_to(&self.drop_dir, path) {
                         Ok(dest) => saved.push(dest),
-                        Err(e) => eprintln!("[drop] Couldn't save {} to {}: {e}", path.display(), self.drop_dir.display()),
+                        Err(e) => {
+                            eprintln!("[drop] Couldn't save {} to {}: {e}", path.display(), self.drop_dir.display());
+                            failed.push(path.file_name().unwrap_or_default().to_string_lossy());
+                            why = e.to_string();
+                        }
                     }
+                }
+                if !failed.is_empty() {
+                    crate::notify::problem("Drag from Windows failed", &format!("Couldn't save {}: {why}", crate::notify::names(&failed)));
                 }
                 println!("[drop] Saved {} file(s) to {} (released before they could be handed to an app).", saved.len(), self.drop_dir.display());
                 if self.reveal

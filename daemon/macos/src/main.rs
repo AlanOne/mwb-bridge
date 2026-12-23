@@ -14,6 +14,7 @@ mod drag_out;
 mod drag_source;
 mod keycode_macos;
 mod logs;
+mod notify;
 mod power;
 mod route;
 mod settings;
@@ -371,6 +372,8 @@ fn run_session(
                 clipboard::copied();
             }
             let mut latest = match latest {
+                // Copied before a pause in syncing.
+                Some(copy) if clipboard::sync_stretch() != Some(copy.stretch) => None,
                 Some(copy) if too_old_to_send(copy.at) => {
                     println!("{} [clipboard] Not sending what was copied here while disconnected: that was a while ago.", timestamp());
                     None
@@ -381,6 +384,7 @@ fn run_session(
             let mut powertoys_only = false;
             if latest.is_none()
                 && let Some(paths) = companion::link().and_then(|l| l.take_failed_copy())
+                && clipboard::sync_on()
             {
                 println!("{} [file-copy] The companion couldn't take the copy, sending it the PowerToys way.", timestamp());
                 latest = Some(ClipboardEvent::Files(paths));
@@ -409,6 +413,14 @@ fn run_session(
                     let (files, skipped) = drag_out::split_sendable(paths);
                     for (path, reason) in &skipped {
                         println!("{} [file-copy] Not sending {} to Windows: {reason}.", timestamp(), path.display());
+                    }
+                    let mut left_out: Vec<String> =
+                        skipped.iter().map(|(path, reason)| format!("{} ({reason})", path.file_name().unwrap_or_default().to_string_lossy())).collect();
+                    left_out.extend(files.iter().skip(1).map(|path| format!("{} (one file at a time)", path.file_name().unwrap_or_default().to_string_lossy())));
+                    if !left_out.is_empty() {
+                        let title = if files.is_empty() { "Copy to Windows failed" } else { "Not everything goes to Windows" };
+                        let body = format!("Without the companion app, PowerToys can't take: {}", notify::names(&left_out));
+                        notify::copy_problem(&notify::TO_WINDOWS, clipboard::generation(), title, &body);
                     }
                     if powertoys_only && files.is_empty() {
                         println!("{} [file-copy] That copy couldn't go through the companion, and PowerToys can't send it either: it wasn't sent. Copy it again once the companion is back.", timestamp());
@@ -531,7 +543,9 @@ fn run_session(
                 let y = unpack_u32_le(&full, 20);
                 let wheel = unpack_u32_le(&full, 24);
                 let flags = unpack_u32_le(&full, 28);
-                controller = Some(src_id);
+                if controller.replace(src_id).is_none() && is_client {
+                    notify::crossed(&notify::FROM_WINDOWS, clipboard::latest_arrival());
+                }
                 if let Some(cg) = cg.as_deref_mut() {
                     lag.arrived(stream);
                     // After a stall, absolute moves queue up: injecting each
@@ -620,7 +634,9 @@ fn run_session(
                 clipboard_kind = Some(package_type);
             }
             PACKAGE_TYPE_CLIPBOARD_DATA_END => {
-                if let (Some((_, shared)), Some(kind)) = (clipboard.as_ref(), clipboard_kind) {
+                if let (Some((_, shared)), Some(kind)) = (clipboard.as_ref(), clipboard_kind)
+                    && clipboard::sync_on()
+                {
                     clipboard::apply_small(kind, std::mem::take(&mut clipboard_buf), shared);
                 }
                 clipboard_buf.clear();
@@ -635,7 +651,9 @@ fn run_session(
                 // own thread since a full pull over a fresh connection
                 // could take a while and shouldn't block this connection's
                 // own receive loop.
-                if let Some((_, shared)) = clipboard.as_ref() {
+                if let Some((_, shared)) = clipboard.as_ref()
+                    && clipboard::sync_on()
+                {
                     println!("[client] Received a big-path-available beat, pulling now.");
                     let cfg = cfg.clone();
                     let shared = (*shared).clone();
@@ -644,6 +662,7 @@ fn run_session(
                     std::thread::spawn(move || {
                         if let Err(e) = clipboard::pull_from_windows(&cfg, peer_addr, &shared, arrival) {
                             eprintln!("(clipboard: big-path pull failed: {e})");
+                            arrival.failed(&format!("Couldn't get what was copied there: {e}"));
                         }
                     });
                 }
@@ -667,6 +686,9 @@ fn run_session(
                     if des_id == cfg.machine_id {
                         active_here = false;
                         controller = None;
+                        if is_client {
+                            notify::crossed(&notify::TO_WINDOWS, clipboard::generation());
+                        }
                     }
                     // A drop held back here ends now (the user let go here),
                     // before the button state is read: it holds the left
@@ -749,6 +771,7 @@ fn run_session(
                     std::thread::spawn(move || {
                         if let Err(e) = clipboard::push_to_windows(&cfg, peer_addr, post_action, &shared) {
                             eprintln!("[big-send] Pushing to Windows failed: {e}");
+                            notify::problem("Sending to Windows failed", &format!("Couldn't reach the PC: {e}"));
                         }
                     });
                 }
@@ -758,8 +781,8 @@ fn run_session(
                 // going on on Windows, it's now over here.
                 let to_us = unpack_u32_le(&full, 12) == cfg.machine_id;
                 active_here |= to_us;
-                if to_us {
-                    controller = Some(src_id);
+                if to_us && controller.replace(src_id).is_none() && is_client {
+                    notify::crossed(&notify::FROM_WINDOWS, clipboard::latest_arrival());
                 }
                 // Only the client session forwards input and sees the
                 // release, so only it starts a new activation's LET_GO.
@@ -839,6 +862,11 @@ fn offer_outgoing_drag(
     let (files, skipped) = drag_out::split_sendable(dragged);
     for (path, reason) in &skipped {
         println!("{} [drag-out] Not sending {} to Windows: {reason}.", timestamp(), path.display());
+    }
+    if !skipped.is_empty() {
+        let title = if files.is_empty() { "Drag to Windows failed" } else { "Not everything goes to Windows" };
+        let left_out: Vec<String> = skipped.iter().map(|(path, reason)| format!("{} ({reason})", path.file_name().unwrap_or_default().to_string_lossy())).collect();
+        notify::problem(title, &format!("Without the companion app, PowerToys can't take: {}", notify::names(&left_out)));
     }
     if files.is_empty() {
         cg.cancel_drag();
@@ -1057,6 +1085,12 @@ fn run_server_listener(active: Arc<Mutex<Config>>) {
 fn network_thread(cfg: Config) {
     keep_input_responsive();
     windows_keys::ENABLED.store(cfg.windows_keys, std::sync::atomic::Ordering::Relaxed);
+    windows_keys::set_app_lists(&cfg.terminal_apps, &cfg.windows_keys_off_apps);
+    // Only ever paused from here: if config.json couldn't be read until now,
+    // it may have been paused from the menu meanwhile.
+    if !cfg.clipboard_sync {
+        clipboard::set_sync(false);
+    }
     // Every Windows PC this Mac can be controlled from; `active` is the one
     // currently connected to (or last tried), which the listeners below
     // answer with.
@@ -1172,6 +1206,7 @@ fn ensure_config_template() {
 
 fn main() {
     logs::keep_trimmed();
+    notify::ask_permission();
     ensure_config_template();
     DISCONNECTED.store(disconnected_flag_path().exists(), Ordering::SeqCst);
 

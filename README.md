@@ -450,7 +450,8 @@ are ignored here — the Mac's own selected input source handles character
 mapping instead, same division of responsibility XKB has on Linux). A
 template is written on first run if none exists. The menu bar icon's
 "Settings..." window edits the main fields (Windows PC, security key, this
-Mac's name and ID, scroll speed), keeps everything else in the file as it
+Mac's name and ID, scroll speed, and the two app lists of **Windows-style
+keys** below), keeps everything else in the file as it
 was, and restarts the app to apply them; "Edit Config..." opens the file
 for the rest, then "Restart App". It checks that the Windows PC has a port
 (`windows-pc.local:15101`), and won't save over a config.json that doesn't
@@ -537,6 +538,36 @@ text fields, Ctrl+arrows/Backspace/Delete by word, Alt+Tab, Alt+F4, a lone
 Win tap (not Win+click or Win+scroll) for Spotlight, Win+E for a Finder window, Win+Shift+S to snip to the
 clipboard, Print Screen for the whole screen to the clipboard, and Finder's
 Enter/Backspace/Delete/F2. Rules live in `daemon/macos/src/windows_keys.rs`.
+
+Two lists in "Settings..." say which apps are different, by their names as
+in Applications, with commas between (`terminal_apps` and
+`windows_keys_off_apps` in config.json, lists of names there; type-checked
+and unit-tested only). **More terminal apps** adds to the terminals the
+bridge knows: Ghostty, Terminal, iTerm, WezTerm, Alacritty, kitty and Warp.
+**Windows-style keys off in** is for apps that should get every key as it
+is, such as a remote desktop (`Windows App`), a virtual machine or a game:
+Ctrl stays Ctrl, Win is Command, and none of the shortcuts above work there.
+
+**Clipboard sync** in the menu bar pauses the clipboard: while it's
+unticked, nothing copied on the Mac goes to Windows, and nothing copied on
+Windows goes to the Mac's clipboard. File copies still on their way are
+stopped, and what was copied before or during the pause doesn't follow once
+you tick it again, so copy it again then. (Windows may not send the very
+same text or image a second time until control has switched machines.) Drags
+still work. Windows itself still sends the Mac what's copied there, and the
+bridge throws it away. The choice survives restarts (`clipboard_sync` in
+config.json). Type-checked and unit-tested only.
+
+**Notifications** tell you when something copied or dragged between the Mac
+and Windows didn't get through, or was left out (without the companion:
+folders, empty files, files over 100 MB, and all but the first file of a
+copy). As every copy is offered to the other machine, a problem with one is
+only shown once you've gone over there, not when you copy and paste on the
+same machine. Cancelling a transfer yourself shows nothing. Trouble Windows
+runs into after everything has arrived (a locked clipboard, say) isn't known
+here, so that's only in the companion's log. macOS asks once whether "MWB Mac Bridge" may send notifications, which can be
+changed in System Settings > Notifications. Type-checked and unit-tested
+only.
 
 **Media and extra keys** (live-tested on the Mac 2026-11-24, Linux
 type-checked only): volume up/down, mute, play/pause and next/previous

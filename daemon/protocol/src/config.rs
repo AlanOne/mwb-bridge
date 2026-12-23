@@ -42,6 +42,20 @@ pub struct Config {
     // `windows_keys.rs`. Toggled from the menu bar; ignored on Linux.
     #[serde(default = "default_windows_keys")]
     pub windows_keys: bool,
+    // macOS only: more apps to treat as terminals under Windows-style keys
+    // (Ctrl stays Ctrl there), next to the ones the bridge knows, by name
+    // as in Applications, e.g. ["Tabby", "Hyper"].
+    #[serde(default, deserialize_with = "names")]
+    pub terminal_apps: Vec<String>,
+    // macOS only: apps where Windows-style keys are off altogether, by name,
+    // e.g. ["Windows App"] for a remote Windows desktop, which wants every
+    // key as it is.
+    #[serde(default, deserialize_with = "names")]
+    pub windows_keys_off_apps: Vec<String>,
+    // macOS only: off means nothing copied on either machine goes to the
+    // other (drags still do). Toggled from the menu bar.
+    #[serde(default = "default_clipboard_sync")]
+    pub clipboard_sync: bool,
     // Which side of this machine's screen faces the Windows PC in MWB's
     // layout ("left", "right", "top", "bottom"). Only used in PowerToys'
     // "Move mouse relatively" mode, where this machine decides when the
@@ -112,6 +126,22 @@ fn default_scroll_speed() -> f64 {
 }
 
 fn default_windows_keys() -> bool {
+    true
+}
+
+/// A list of names, or one string with commas between them. Anything else
+/// counts as none: a slip in an optional list mustn't keep the whole config
+/// from loading, and with it the bridge from connecting.
+fn names<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    use serde_json::Value;
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Array(list) => list.into_iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        Value::String(list) => list.split(',').map(|name| name.trim().to_string()).collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn default_clipboard_sync() -> bool {
     true
 }
 
@@ -196,4 +226,22 @@ pub fn write_whole(path: &std::path::Path, body: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temp);
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slip_in_an_app_list_doesnt_stop_the_config_from_loading() {
+        let load = |lists: &str| {
+            let text = format!(r#"{{"security_key": "k", "windows_ip": "pc:15101", "machine_name": "mac", "machine_id": 2{lists}}}"#);
+            serde_json::from_str::<Config>(&text).unwrap().terminal_apps
+        };
+        assert_eq!(load(""), Vec::<String>::new());
+        assert_eq!(load(r#", "terminal_apps": ["Tabby", 1]"#), ["Tabby"]);
+        assert_eq!(load(r#", "terminal_apps": "Tabby, Hyper""#), ["Tabby", "Hyper"]);
+        assert_eq!(load(r#", "terminal_apps": null"#), Vec::<String>::new());
+        assert_eq!(load(r#", "terminal_apps": 3"#), Vec::<String>::new());
+    }
 }

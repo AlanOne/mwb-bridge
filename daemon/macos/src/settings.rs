@@ -26,6 +26,8 @@ enum Kind {
     Secret,
     MachineId,
     PositiveNumber,
+    /// Names separated by commas, a list in config.json. May be empty.
+    Names,
 }
 
 const FIELDS: &[Field] = &[
@@ -34,10 +36,12 @@ const FIELDS: &[Field] = &[
     Field { key: "machine_name", label: "This Mac's name", kind: Kind::Text },
     Field { key: "machine_id", label: "This Mac's ID", kind: Kind::MachineId },
     Field { key: "scroll_speed", label: "Scroll speed", kind: Kind::PositiveNumber },
+    Field { key: "terminal_apps", label: "More terminal apps", kind: Kind::Names },
+    Field { key: "windows_keys_off_apps", label: "Windows-style keys off in", kind: Kind::Names },
 ];
 
 const ROW: f64 = 30.0;
-const LABEL_WIDTH: f64 = 170.0;
+const LABEL_WIDTH: f64 = 185.0;
 const FIELD_WIDTH: f64 = 230.0;
 const SAVE: isize = 1000; // NSAlertFirstButtonReturn
 
@@ -86,6 +90,9 @@ pub fn show(mtm: MainThreadMarker) {
                 NSTextField::initWithFrame(NSTextField::alloc(mtm), frame)
             };
             input.setStringValue(&NSString::from_str(&display_value(current.get(field.key))));
+            if field.kind == Kind::Names {
+                input.setPlaceholderString(Some(&NSString::from_str("App names, with commas between")));
+            }
             view.addSubview(&input);
             inputs.push(input);
         }
@@ -97,6 +104,9 @@ pub fn show(mtm: MainThreadMarker) {
         #[allow(deprecated)]
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
         if alert.runModal() != SAVE {
+            // Back to the app that was in front. This one also couldn't show
+            // its notifications there.
+            NSApplication::sharedApplication(mtm).hide(None);
             return;
         }
 
@@ -126,6 +136,7 @@ fn display_value(value: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
         _ => String::new(),
     }
 }
@@ -148,6 +159,7 @@ fn apply(config: &mut Map<String, Value>, typed: &[String]) -> Result<(), String
                 Ok(n) if n > 0.0 && n.is_finite() => serde_json::Number::from_f64(n).map(Value::Number).ok_or("not a number")?,
                 _ => return Err(format!("{} must be a number above 0 (1 is normal).", field.label)),
             },
+            Kind::Names => value.split(',').map(str::trim).filter(|name| !name.is_empty()).map(Value::from).collect(),
         };
         updates.push((field.key, parsed));
     }
@@ -236,7 +248,19 @@ mod tests {
     use super::*;
 
     fn typed(values: [&str; 5]) -> Vec<String> {
-        values.iter().map(|s| s.to_string()).collect()
+        values.iter().chain(&["", ""]).map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn app_names_are_typed_with_commas_and_saved_as_a_list() {
+        let mut config: Map<String, Value> = serde_json::from_str(r#"{"terminal_apps": ["Tabby"]}"#).unwrap();
+        assert_eq!(display_value(config.get("terminal_apps")), "Tabby");
+        let mut values = typed(["pc.local:15101", "key", "mac", "7", "1.5"]);
+        values[5] = "Tabby, Hyper,".into();
+        apply(&mut config, &values).unwrap();
+        assert_eq!(config["terminal_apps"], serde_json::json!(["Tabby", "Hyper"]));
+        assert_eq!(config["windows_keys_off_apps"], serde_json::json!([]));
+        assert_eq!(display_value(config.get("terminal_apps")), "Tabby, Hyper");
     }
 
     #[test]

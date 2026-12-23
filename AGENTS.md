@@ -150,7 +150,9 @@ Files and commands:
 Files and commands:
 
 - Config: `~/Library/Application Support/mwb-mac-bridge/config.json`
-  (same fields as Linux, plus `other_windows_pcs`; `xkb_*` are ignored).
+  (same fields as Linux, plus `other_windows_pcs`, `windows_keys`,
+  `terminal_apps`, `windows_keys_off_apps` and `clipboard_sync`; `xkb_*` are
+  ignored).
   Status: `status.json` in the same folder.
 - Logs: `~/Library/Logs/mwb-mac-bridge/mwb-mac-bridge.log` and
   `mwb-mac-bridge.err.log`. Past 5 MB each becomes `.log.old` and starts
@@ -207,6 +209,9 @@ Most work since early November 2026 went into the macOS build. On Linux:
   ready in `mwb_protocol::companion` (`open`, `send_files`,
   `receive_files`, `expand_offer_paths`, `Transfers`, `progress_line`);
   the Mac's `companion.rs` is the client to port.
+- **No clipboard pause and no failure notifications.** The Mac's menu can
+  pause clipboard sync (`clipboard_sync`), and it shows a notification when
+  a copy or drag didn't get through.
 - **No Disconnect.** The Mac's menu can keep the bridge off Windows until
   Connect, handing control back first. On Linux the only way is stopping
   the service, which doesn't hand control back.

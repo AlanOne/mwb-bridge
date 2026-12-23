@@ -16,7 +16,8 @@
 // The rules themselves (`rewrite`) are a pure function so they can be unit
 // tested; `CgInput` owns the per-keypress state and does the posting.
 // Toggled live from the menu bar (`ENABLED`), persisted as `windows_keys` in
-// config.json.
+// config.json. `windows_keys_off_apps` there lists apps where all of this is
+// off, `terminal_apps` more terminals than the ones known here.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +95,16 @@ pub enum AppKind {
     Terminal,
     Finder,
     Other,
+    /// Windows-style keys are off in it (`windows_keys_off_apps`): every
+    /// key goes there as it is.
+    Off,
+}
+
+impl AppKind {
+    /// Whether Ctrl and Win swap roles in it.
+    pub fn swaps_ctrl_and_win(self) -> bool {
+        matches!(self, Self::Finder | Self::Other)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,6 +141,10 @@ pub fn rewrite(evdev: u32, mods: ModifierState, app: AppKind, in_text: &mut dyn 
     let only_alt = mods.alt && !mods.ctrl && !mods.super_ && !mods.level3;
     let only_win = mods.super_ && !mods.ctrl && !mods.alt && !mods.level3;
     let none = !mods.ctrl && !mods.alt && !mods.super_ && !mods.level3;
+
+    if app == AppKind::Off {
+        return Action::Raw;
+    }
 
     // Everywhere, terminals included
     if only_alt && evdev == EV_TAB {
@@ -254,24 +269,62 @@ fn executable_path(pid: i32) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-const TERMINAL_APPS: &[&str] = &[
-    "/Ghostty.app/",
-    "/Terminal.app/",
-    "/iTerm.app/",
-    "/WezTerm.app/",
-    "/Alacritty.app/",
-    "/kitty.app/",
-    "/Warp.app/",
-];
+const TERMINAL_APPS: &[&str] = &["Ghostty", "Terminal", "iTerm", "WezTerm", "Alacritty", "kitty", "Warp"];
 
-pub fn classify_app_path(path: &str) -> AppKind {
-    if TERMINAL_APPS.iter().any(|t| path.contains(t)) {
-        AppKind::Terminal
-    } else if path.contains("/Finder.app/") {
-        AppKind::Finder
-    } else {
-        AppKind::Other
+/// The apps the rules treat differently, by name (see `app_name`).
+struct AppLists {
+    terminals: Vec<String>,
+    off: Vec<String>,
+}
+
+impl AppLists {
+    /// The known terminals and `more_terminals`, and the apps where
+    /// Windows-style keys are off, which wins if an app is in both.
+    fn new(more_terminals: &[String], off: &[String]) -> Self {
+        let names = |list: &[String]| list.iter().map(|n| app_name(n)).filter(|n| !n.is_empty()).collect::<Vec<_>>();
+        let mut terminals: Vec<String> = TERMINAL_APPS.iter().map(|n| app_name(n)).collect();
+        terminals.extend(names(more_terminals));
+        Self { terminals, off: names(off) }
     }
+
+    /// `path` is the app's executable. Any app bundle it's in counts (some
+    /// apps run as a helper app inside their own bundle), and so does the
+    /// executable's own name, for apps that aren't in a bundle.
+    fn classify(&self, path: &str) -> AppKind {
+        let executable = path.rsplit('/').next();
+        let names: Vec<String> = path.split('/').filter(|part| part.to_lowercase().ends_with(".app")).chain(executable).map(app_name).collect();
+        let any_in = |list: &[String]| names.iter().any(|n| list.contains(n));
+        if any_in(&self.off) {
+            AppKind::Off
+        } else if any_in(&self.terminals) {
+            AppKind::Terminal
+        } else if path.contains("/Finder.app/") {
+            AppKind::Finder
+        } else {
+            AppKind::Other
+        }
+    }
+}
+
+/// An app's name for comparing: `.app` at the end, upper and lower case, and
+/// how accented letters are written don't matter.
+fn app_name(name: &str) -> String {
+    let name = crate::clipboard::composed(std::path::Path::new(name.trim())).to_lowercase();
+    name.strip_suffix(".app").unwrap_or(&name).trim().to_string()
+}
+
+static APP_LISTS: std::sync::RwLock<Option<AppLists>> = std::sync::RwLock::new(None);
+
+/// Takes `terminal_apps` and `windows_keys_off_apps` from the config.
+pub fn set_app_lists(terminals: &[String], off: &[String]) {
+    *APP_LISTS.write().unwrap() = Some(AppLists::new(terminals, off));
+}
+
+fn classify_app_path(path: &str) -> AppKind {
+    if let Some(lists) = APP_LISTS.read().unwrap().as_ref() {
+        return lists.classify(path);
+    }
+    AppLists::new(&[], &[]).classify(path)
 }
 
 // The focused app, looked up at most this often: each lookup is an
@@ -299,14 +352,19 @@ pub fn forget_focused_app() {
 }
 
 fn look_up_focused_app() -> AppKind {
-    let Some(app) = copy_attribute(&system_wide(), "AXFocusedApplication") else {
-        return AppKind::Other;
-    };
-    let mut pid = 0;
-    if unsafe { AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) } != 0 {
-        return AppKind::Other;
-    }
-    executable_path(pid).map(|p| classify_app_path(&p)).unwrap_or(AppKind::Other)
+    let pid = copy_attribute(&system_wide(), "AXFocusedApplication").and_then(|app| {
+        let mut pid = 0;
+        (unsafe { AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) } == 0).then_some(pid)
+    });
+    // On a thread without a pool of its own.
+    objc2::rc::autoreleasepool(|_| {
+        // Some apps (games, say) don't answer Accessibility.
+        let path = pid.and_then(executable_path).or_else(|| {
+            let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            Some(app.executableURL()?.path()?.to_string())
+        });
+        path.map_or(AppKind::Other, |p| classify_app_path(&p))
+    })
 }
 
 /// Whether the focused element is an editable text field. Apps that don't
@@ -406,5 +464,36 @@ mod tests {
         assert_eq!(classify_app_path("/Applications/Ghostty.app/Contents/MacOS/ghostty"), AppKind::Terminal);
         assert_eq!(classify_app_path("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"), AppKind::Finder);
         assert_eq!(classify_app_path("/Applications/Safari.app/Contents/MacOS/Safari"), AppKind::Other);
+    }
+
+    #[test]
+    fn apps_can_be_added_by_name() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let lists = AppLists::new(&list(&["tabby.app", "Both", " "]), &list(&["Windows App", "both", "\u{010d}rka"]));
+        assert_eq!(lists.classify("/Applications/Tabby.app/Contents/MacOS/Tabby"), AppKind::Terminal);
+        assert_eq!(lists.classify("/Applications/Ghostty.app/Contents/MacOS/ghostty"), AppKind::Terminal);
+        assert_eq!(lists.classify("/Applications/Windows App.app/Contents/MacOS/Windows App"), AppKind::Off);
+        assert_eq!(lists.classify("/Applications/Both.app/Contents/MacOS/Both"), AppKind::Off);
+        // As macOS hands out paths: the accent as a character of its own.
+        assert_eq!(lists.classify("/Applications/C\u{030c}rka.app/Contents/MacOS/x"), AppKind::Off);
+        assert_eq!(lists.classify("/opt/games/tabby"), AppKind::Terminal);
+        // A name has to match whole.
+        assert_eq!(lists.classify("/Applications/Not Tabby.app/Contents/MacOS/x"), AppKind::Other);
+        assert_eq!(lists.classify("/Users/tabby/Applications/Notes.app/Contents/MacOS/Notes"), AppKind::Other);
+    }
+
+    #[test]
+    fn nothing_changes_where_windows_style_keys_are_off() {
+        for (key, m) in [
+            (EV_TAB, mods(false, false, true, false)),
+            (EV_F4, mods(false, false, true, false)),
+            (EV_E, mods(false, false, false, true)),
+            (EV_LEFT, mods(false, true, false, false)),
+            (EV_HOME, NONE),
+            (EV_SYSRQ, NONE),
+        ] {
+            assert_eq!(r(key, m, AppKind::Off, true), Action::Raw);
+        }
+        assert!(!AppKind::Off.swaps_ctrl_and_win() && !AppKind::Terminal.swaps_ctrl_and_win() && AppKind::Finder.swaps_ctrl_and_win());
     }
 }

@@ -43,6 +43,12 @@ impl<T: PartialEq> Synced<T> {
         result
     }
 
+    /// Forgets what the clipboards hold: after a pause in syncing, whatever
+    /// is copied next is a new copy.
+    pub fn forget(&mut self) {
+        (self.content, self.seen) = (None, None);
+    }
+
     /// Changes with every `apply`. What the watcher read from the clipboard
     /// before one is out of date after it, and mustn't go to `is_new`: it
     /// would look like a new copy, though it may have come from Windows
@@ -96,6 +102,15 @@ mod tests {
         synced.apply("X", || Ok::<_, ()>(())).unwrap();
         assert!(!synced.is_new("X"));
         assert!(synced.is_new("Y"));
+        assert!(synced.is_new("X"));
+    }
+
+    #[test]
+    fn what_windows_sent_before_a_pause_is_sent_when_copied_after_it() {
+        let mut synced = Synced::new(None);
+        // Paused before the watcher ever saw it here.
+        synced.apply("X", || Ok::<_, ()>(())).unwrap();
+        synced.forget();
         assert!(synced.is_new("X"));
     }
 

@@ -6,6 +6,7 @@
 // companion's offers of files dragged on Windows. Without a companion,
 // drag-and-drop falls back to PowerToys' own single-file mechanism.
 
+use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +30,10 @@ pub struct Link {
     /// Offers of files dragged on Windows, waiting for the network thread.
     offers: Mutex<Vec<Offer>>,
     /// Offers of files copied on Windows, waiting for the network thread.
-    clipboard_offers: Mutex<Vec<Offer>>,
+    /// With the stretch of syncing they came in.
+    clipboard_offers: Mutex<Vec<(Option<u64>, Offer)>>,
+    /// The file copies on their way, either way (drags aren't in here).
+    copies: Mutex<HashSet<u64>>,
     /// The Windows PC currently connected to (its key and our name).
     config: Arc<Mutex<Config>>,
     /// File transfers to and from the companion going on now.
@@ -44,6 +48,18 @@ struct FailedCopy {
     generation: u64,
     at: SystemTime,
     paths: Vec<PathBuf>,
+}
+
+/// See `Link::track_copy`.
+pub struct TrackedCopy {
+    link: Arc<Link>,
+    id: u64,
+}
+
+impl Drop for TrackedCopy {
+    fn drop(&mut self) {
+        self.link.copies.lock().unwrap().remove(&self.id);
+    }
 }
 
 static LINK: OnceLock<Arc<Link>> = OnceLock::new();
@@ -63,6 +79,7 @@ pub fn start(config: Arc<Mutex<Config>>, peer: fn() -> Option<SocketAddr>) {
         active: AtomicBool::new(false),
         offers: Mutex::new(Vec::new()),
         clipboard_offers: Mutex::new(Vec::new()),
+        copies: Mutex::new(HashSet::new()),
         config,
         transfers: proto::Transfers::default(),
         failed_copy: Mutex::new(None),
@@ -184,7 +201,7 @@ impl Link {
                 Ok((proto::CLIPBOARD_TO_MAC, body)) => match serde_json::from_slice::<Offer>(&body) {
                     Ok(offer) => {
                         println!("[companion] Files copied on Windows ({}): {}", offer.id, name_list(&offer));
-                        self.clipboard_offers.lock().unwrap().push(offer);
+                        self.clipboard_offers.lock().unwrap().push((crate::clipboard::sync_stretch(), offer));
                     }
                     Err(e) => eprintln!("[companion] Unreadable clipboard offer: {e}"),
                 },
@@ -232,9 +249,19 @@ impl Link {
     }
 
     /// The bridge's connection ended, and with it whatever control this Mac
-    /// had (the companion notices the end of its own connection).
+    /// had. PowerToys takes control back without a word then, so no INACTIVE
+    /// would follow, and the companion's own connection often lives through
+    /// it: if this Mac had control, that one ends too, which the companion
+    /// takes for the end of any drag.
     pub fn forget_active(&self) {
-        self.active.store(false, Ordering::SeqCst);
+        let mut writer = self.writer.lock().unwrap();
+        if self.active.swap(false, Ordering::SeqCst)
+            && let Some(w) = writer.take()
+        {
+            println!("[companion] The bridge's connection ended while this Mac had control, reconnecting to the companion too.");
+            let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+            self.connected.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -290,7 +317,15 @@ impl Link {
     /// copied since and it wasn't long ago.
     pub fn take_failed_copy(&self) -> Option<Vec<PathBuf>> {
         let failed = self.failed_copy.lock().unwrap().take()?;
-        (failed.generation == crate::clipboard::generation() && !too_old_to_send(failed.at)).then_some(failed.paths)
+        if failed.generation != crate::clipboard::generation() {
+            return None;
+        }
+        if too_old_to_send(failed.at) {
+            let why = "The connection dropped while the files were being sent. Copy them again.";
+            crate::notify::copy_problem(&crate::notify::TO_WINDOWS, failed.generation, "Copy to Windows failed", why);
+            return None;
+        }
+        Some(failed.paths)
     }
 
     /// Offers of files dragged on Windows that arrived since the last call.
@@ -299,8 +334,31 @@ impl Link {
     }
 
     /// Offers of files copied on Windows that arrived since the last call.
+    /// Not those from before or during a pause in syncing the clipboard.
     pub fn take_clipboard_offers(&self) -> Vec<Offer> {
-        std::mem::take(&mut *self.clipboard_offers.lock().unwrap())
+        let offers = std::mem::take(&mut *self.clipboard_offers.lock().unwrap());
+        let now = crate::clipboard::sync_stretch();
+        let (current, old): (Vec<_>, Vec<_>) = offers.into_iter().partition(|(stretch, _)| now.is_some() && *stretch == now);
+        for (_, offer) in old {
+            println!("[companion] Leaving copy {} on Windows: clipboard sync is paused, or was.", offer.id);
+        }
+        current.into_iter().map(|(_, offer)| offer).collect()
+    }
+
+    /// Marks transfer `id` as a file copy until the result is dropped, for
+    /// `cancel_copies`.
+    pub fn track_copy(self: &Arc<Self>, id: u64) -> TrackedCopy {
+        self.copies.lock().unwrap().insert(id);
+        TrackedCopy { link: self.clone(), id }
+    }
+
+    /// Stops every file copy on its way, or about to be: clipboard sync was
+    /// paused.
+    pub fn cancel_copies(&self) {
+        let ids: Vec<u64> = self.copies.lock().unwrap().iter().copied().collect();
+        for id in ids {
+            self.cancel(id);
+        }
     }
 
     /// Offers `files` under a fresh id with `frame` (a drag or a copy) and
@@ -325,9 +383,10 @@ impl Link {
         let link = self.clone();
         let generation = crate::clipboard::generation();
         std::thread::spawn(move || {
+            let is_copy = frame == proto::CLIPBOARD_TO_WINDOWS;
             // A copy that doesn't get through goes back for PowerToys.
             let give_back = |paths: Vec<PathBuf>| {
-                if frame == proto::CLIPBOARD_TO_WINDOWS {
+                if is_copy {
                     // Never over a newer copy that failed too (both fail
                     // together when the link dies).
                     let mut slot = link.failed_copy.lock().unwrap();
@@ -336,15 +395,41 @@ impl Link {
                     }
                 }
             };
+            let problem = |title: &str, body: &str| {
+                if is_copy {
+                    crate::notify::copy_problem(&crate::notify::TO_WINDOWS, generation, title, body);
+                } else {
+                    crate::notify::problem(title, body);
+                }
+            };
+            let title = if is_copy { "Copy to Windows failed" } else { "Drag to Windows failed" };
             let (files, skipped) = proto::expand_offer_paths(&paths);
             for path in &skipped {
-                println!("[companion] Not sending {}: it couldn't be read, or is a link to a folder inside one.", path.display());
+                println!("[companion] Not sending {}: it can't be read, is a link to a folder inside one, or is past the first {} files.", path.display(), proto::MAX_OFFER_FILES);
             }
             if files.is_empty() {
                 println!("[companion] Nothing to send in that {what} (only empty folders?).");
+                problem(title, "There's nothing in it to send: only empty folders, or files that can't be read.");
                 return;
             }
+            if !skipped.is_empty() {
+                let names: Vec<_> = skipped.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy()).collect();
+                problem("Not everything goes to Windows", &format!("Left out (unreadable, links to folders, or too many files): {}", crate::notify::names(&names)));
+            }
+            let lost = |why: &str| {
+                // A copy gets another chance, the PowerToys way.
+                if !is_copy {
+                    problem(title, why);
+                }
+            };
             let id = next_offer_id();
+            // Tracked first, then checked: a pause right after the check
+            // finds it to cancel.
+            let _copy = is_copy.then(|| link.track_copy(id));
+            if is_copy && generation != crate::clipboard::generation() {
+                println!("[companion] Not sending {what} {id}: something newer was copied, or clipboard sync was paused.");
+                return;
+            }
             let offer = Offer {
                 id,
                 files: files
@@ -354,6 +439,7 @@ impl Link {
             };
             if !link.send(frame, &offer) {
                 eprintln!("[companion] Couldn't offer {what} {id}: the companion link dropped.");
+                lost("The connection to the companion app dropped.");
                 give_back(paths);
                 return;
             }
@@ -363,6 +449,7 @@ impl Link {
                 Err(e) => {
                     eprintln!("[companion] Sending {what} {id} failed: {e}");
                     if !link.transfers.was_cancelled(id) {
+                        lost(&format!("Couldn't send the files: {e}"));
                         give_back(paths);
                     }
                 }

@@ -14,7 +14,7 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -37,6 +37,8 @@ pub const FILE_LISTEN_PORT: u16 = 15100;
 /// Something copied here, and when, so it isn't sent long after.
 pub struct LocalCopy {
     pub at: SystemTime,
+    /// The stretch of syncing it was made in (see `sync_stretch`).
+    pub stretch: u64,
     pub event: ClipboardEvent,
 }
 
@@ -133,7 +135,10 @@ impl ClipboardShared {
     fn apply(&self, ready: Ready) {
         match self.synced.lock().unwrap().apply(ready.content, ready.write) {
             Ok(()) => println!("(clipboard: {} from Windows is on the clipboard)", ready.what),
-            Err(e) => eprintln!("(clipboard: couldn't put {} from Windows on the clipboard: {e})", ready.what),
+            Err(e) => {
+                eprintln!("(clipboard: couldn't put {} from Windows on the clipboard: {e})", ready.what);
+                crate::notify::problem("Copy from Windows failed", &format!("Couldn't put it on the clipboard: {e}"));
+            }
         }
     }
 
@@ -147,6 +152,50 @@ impl ClipboardShared {
     }
 }
 
+/// Goes up by one with every pause and every resume: odd while paused.
+static SYNC: AtomicU64 = AtomicU64::new(0);
+/// The pasteboard's change count when syncing was last resumed.
+static RESUMED_AT: AtomicIsize = AtomicIsize::new(0);
+/// The state behind the running watcher, for `set_sync`.
+static WATCHED: std::sync::OnceLock<ClipboardShared> = std::sync::OnceLock::new();
+
+/// Which stretch of syncing the clipboard with Windows this is, or `None`
+/// while it's paused from the menu bar. Whatever is copied, on either
+/// machine, only goes to the other within the stretch it was copied in: so
+/// nothing copied before or during a pause gets there after it. Drags aren't
+/// affected.
+pub fn sync_stretch() -> Option<u64> {
+    let sync = SYNC.load(Ordering::SeqCst);
+    (sync % 2 == 0).then_some(sync)
+}
+
+pub fn sync_on() -> bool {
+    sync_stretch().is_some()
+}
+
+/// Pauses or resumes syncing (the menu bar's "Clipboard sync").
+pub fn set_sync(on: bool) {
+    if on == sync_on() {
+        return;
+    }
+    if on {
+        // Before syncing is on, for the watcher to find.
+        RESUMED_AT.store(pasteboard_change_count(), Ordering::SeqCst);
+        if let Some(shared) = WATCHED.get() {
+            shared.synced.lock().unwrap().forget();
+        }
+    }
+    // Unless another thread was first.
+    let _ = SYNC.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |sync| ((sync % 2 == 0) != on).then_some(sync + 1));
+    // Windows may still ask for the last copy, or be getting it: too late.
+    copied();
+    if !on && let Some(link) = crate::companion::link() {
+        // On a thread: this is the menu's, and telling the companion can
+        // take a while.
+        std::thread::spawn(move || link.cancel_copies());
+    }
+}
+
 /// Something copied on Windows that's on its way to this clipboard. Big
 /// content takes a while to arrive, on a thread of its own: it mustn't land
 /// over anything copied since, on either machine.
@@ -154,6 +203,8 @@ impl ClipboardShared {
 pub struct Arrival {
     id: u64,
     pasteboard: isize,
+    /// The stretch of syncing it was copied in, `None` if that was paused.
+    stretch: Option<u64>,
 }
 
 static LATEST_ARRIVAL: AtomicU64 = AtomicU64::new(0);
@@ -173,7 +224,22 @@ impl Arrival {
     /// Call as soon as Windows says there's something, not once it's here.
     pub fn begin() -> Self {
         let pasteboard = pasteboard_change_count();
-        Self { id: LATEST_ARRIVAL.fetch_add(1, Ordering::SeqCst) + 1, pasteboard }
+        let id = LATEST_ARRIVAL.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::notify::copied(&crate::notify::FROM_WINDOWS, id);
+        Self { id, pasteboard, stretch: sync_stretch() }
+    }
+
+    /// Whether syncing hasn't been paused since it was copied.
+    fn still_synced(&self) -> bool {
+        self.stretch.is_some() && self.stretch == sync_stretch()
+    }
+
+    /// It didn't get here. Nobody misses it if something newer was copied
+    /// meanwhile, or syncing was paused.
+    pub fn failed(&self, why: &str) {
+        if self.still_synced() && LATEST_ARRIVAL.load(Ordering::SeqCst) == self.id && pasteboard_change_count() == self.pasteboard {
+            crate::notify::copy_problem(&crate::notify::FROM_WINDOWS, self.id, "Copy from Windows failed", why);
+        }
     }
 
     /// Has the clipboard thread put what `decode` gives on the clipboard,
@@ -192,6 +258,10 @@ impl Arrival {
                         // newer, and the check right before writing sees it.
                         let Some(ready) = decode() else { return };
                         let what = ready.what.clone();
+                        if !arrival.still_synced() {
+                            println!("(clipboard: syncing was paused, not putting {what} from Windows on the clipboard)");
+                            return;
+                        }
                         if !writes.put(arrival, pasteboard_change_count, || shared.apply(ready)) {
                             println!("(clipboard: {what} from Windows arrived after something newer was copied: not putting it on the clipboard)");
                         }
@@ -449,8 +519,20 @@ fn write_outbound_image(png: &[u8]) -> std::io::Result<PathBuf> {
 /// `text_wins_over_image` for the one exception).
 pub fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared) {
     let mut last_change = pasteboard_change_count();
+    let _ = WATCHED.set(shared.clone());
+    let mut stretch = sync_stretch();
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        // Not looked at while paused, and what was copied until syncing was
+        // resumed isn't sent after that either.
+        let Some(current) = sync_stretch() else {
+            stretch = None;
+            continue;
+        };
+        if stretch != Some(current) {
+            stretch = Some(current);
+            last_change = RESUMED_AT.load(Ordering::SeqCst);
+        }
         // Nothing is read until the pasteboard has changed: reading an
         // image means fetching it as TIFF and converting it to RGBA, every
         // half second for as long as one sits on the clipboard otherwise. A
@@ -475,7 +557,7 @@ pub fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared
         };
         last_change = change;
         if new && let Some(event) = event_for(content) {
-            let _ = clip_tx.send(LocalCopy { at: SystemTime::now(), event });
+            let _ = clip_tx.send(LocalCopy { at: SystemTime::now(), stretch: current, event });
         }
     }
 }
@@ -624,9 +706,10 @@ impl Pull {
 /// reads the header of whatever it has for us: a big-path image (name
 /// `"image"`), big-path text (name `"text"`) or a copied or dragged file
 /// (name = its full Windows path).
-/// `post_action` tells Windows why we're asking (`POST_ACTION_*`). `None`
-/// when Windows sends no real payload (its errors come as a size-0 header).
-fn open_pull(cfg: &Config, peer_addr: Option<SocketAddr>, post_action: u32) -> std::io::Result<Option<Pull>> {
+/// `post_action` tells Windows why we're asking (`POST_ACTION_*`). What
+/// Windows can't send comes as a size-0 header that says why, which is the
+/// error then (see `refusal`).
+fn open_pull(cfg: &Config, peer_addr: Option<SocketAddr>, post_action: u32) -> std::io::Result<Pull> {
     let mut stream = connect_to_windows_clipboard_port(cfg, peer_addr)?;
     let mut channel = Channel::open(&mut stream, &cfg.security_key, Role::Client, Purpose::Clipboard)?;
 
@@ -640,14 +723,26 @@ fn open_pull(cfg: &Config, peer_addr: Option<SocketAddr>, post_action: u32) -> s
     let mut header = [0u8; CLIPBOARD_FILE_HEADER_SIZE];
     channel.receive(&mut stream, &mut header)?;
     let Some((size, name)) = parse_file_header(&header) else {
-        eprintln!("[pull] Couldn't parse the file header, aborting.");
-        return Ok(None);
+        return Err(std::io::Error::other("Windows sent something unreadable"));
     };
-    if size == 0 || size > MAX_CLIPBOARD_FILE_SIZE {
-        eprintln!("[pull] Rejected: size={size} name={name:?} (likely a sender-side error, not a real payload).");
-        return Ok(None);
+    if size == 0 {
+        return Err(std::io::Error::other(refusal(&name)));
     }
-    Ok(Some(Pull { stream, channel, size, name }))
+    if size > MAX_CLIPBOARD_FILE_SIZE {
+        return Err(std::io::Error::other(format!("{} is over 100 MB", safe_file_name(&name))));
+    }
+    Ok(Pull { stream, channel, size, name })
+}
+
+/// Why Windows sent nothing, from the name in its size-0 header:
+/// `C:\path\name - Folder is not supported, zip it first!`, or
+/// `C:\path\name not found!`, or just the path for an empty file.
+fn refusal(name: &str) -> String {
+    match name.rsplit_once(" - ") {
+        Some((path, why)) if why.ends_with('!') => format!("{}: {}", safe_file_name(path), why.trim_end_matches('!')),
+        _ if name.ends_with('!') => safe_file_name(name.trim_end_matches('!')),
+        _ => format!("{} is empty", safe_file_name(name)),
+    }
 }
 
 /// Pulls whatever Windows announced for copy and paste and puts it on the
@@ -655,7 +750,7 @@ fn open_pull(cfg: &Config, peer_addr: Option<SocketAddr>, post_action: u32) -> s
 /// `pull_file_from_windows`.
 pub fn pull_from_windows(cfg: &Config, peer_addr: Option<SocketAddr>, shared: &ClipboardShared, arrival: Arrival) -> std::io::Result<()> {
     crate::drag_in::prune_old_drags(&received_copies_dir(), KEEP_COPIES);
-    let Some(mut pull) = open_pull(cfg, peer_addr, POST_ACTION_OTHER)? else { return Ok(()) };
+    let mut pull = open_pull(cfg, peer_addr, POST_ACTION_OTHER)?;
     let (size, name) = (pull.size, pull.name.clone());
 
     if name == BIG_PATH_IMAGE_NAME || name == BIG_PATH_TEXT_NAME {
@@ -709,10 +804,19 @@ pub fn receive_companion_copy(link: &Arc<crate::companion::Link>, offer: mwb_pro
     let shared = shared.clone();
     std::thread::spawn(move || {
         crate::drag_in::prune_old_drags(&received_copies_dir(), KEEP_COPIES);
+        let _copy = link.track_copy(offer.id);
+        if !arrival.still_synced() {
+            return;
+        }
         let dir = received_copies_dir().join(offer.id.to_string());
         match link.fetch_files(&offer, &dir, |_| {}) {
             Ok(paths) => put_files(arrival, paths, &shared),
-            Err(e) => eprintln!("[file-copy] Fetching files copied on Windows failed: {e}"),
+            Err(e) => {
+                eprintln!("[file-copy] Fetching files copied on Windows failed: {e}");
+                if !mwb_protocol::companion::is_cancelled(&e) {
+                    arrival.failed(&format!("Couldn't get the files copied there: {e}"));
+                }
+            }
         }
     });
 }
@@ -737,9 +841,7 @@ pub fn dragged_files_dir() -> PathBuf {
 /// as it arrives. `on_created` gets its path as soon as the (still empty)
 /// file exists, so a drag of it can start while the rest downloads.
 pub fn fetch_dragged_file(cfg: &Config, peer_addr: Option<SocketAddr>, dir: &std::path::Path, on_created: impl FnOnce(&std::path::Path)) -> std::io::Result<PathBuf> {
-    let Some(mut pull) = open_pull(cfg, peer_addr, POST_ACTION_DESKTOP)? else {
-        return Err(std::io::Error::other("Windows sent no file"));
-    };
+    let mut pull = open_pull(cfg, peer_addr, POST_ACTION_DESKTOP)?;
     std::fs::create_dir_all(dir)?;
     let dest = dir.join(safe_file_name(&pull.name));
     let mut file = std::fs::File::create(&dest)?;
@@ -799,7 +901,14 @@ fn serve_pending(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option
     // A pull carries one file, so only the first of several. Windows
     // usually asks for a push instead (see push_to_windows); it only pulls
     // over a message connection it opened itself.
-    let first = pending.lock().unwrap().as_ref().and_then(|o| outbound_items(o).into_iter().next());
+    let first = {
+        let pending = pending.lock().unwrap();
+        // A copy that a newer one has replaced isn't offered any more, nor
+        // any while syncing is paused.
+        let generation = PENDING_GENERATION.load(Ordering::SeqCst);
+        let stale = generation != u64::MAX && (!sync_on() || superseded(Some(generation)));
+        pending.as_ref().filter(|_| !stale).and_then(|o| outbound_items(o).into_iter().next())
+    };
     let Some(item) = first else {
         let header = build_file_header(0, "Nothing currently available");
         channel.send(&mut stream, &header)?;
@@ -831,8 +940,8 @@ pub fn push_to_windows(cfg: &Config, peer_addr: Option<SocketAddr>, post_action:
     // For the clipboard, only while nothing newer has been copied (see
     // CLIPBOARD_GENERATION); a drag's file goes regardless.
     let current = if post_action == POST_ACTION_OTHER {
-        if pending_generation != CLIPBOARD_GENERATION.load(Ordering::SeqCst) {
-            println!("[big-send] Windows asked for clipboard data that a newer copy has replaced, not sending it.");
+        if !sync_on() || superseded(Some(pending_generation)) {
+            println!("[big-send] Windows asked for clipboard data that a newer copy has replaced, or that was copied before a pause: not sending it.");
             return Ok(());
         }
         Some(pending_generation)
@@ -856,7 +965,13 @@ static PENDING_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Something new was copied here and is being sent to Windows, so any
 /// older clipboard content still waiting to be pushed is stale.
 pub fn copied() {
-    CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let copy = CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::notify::copied(&crate::notify::TO_WINDOWS, copy);
+}
+
+/// The latest copy from Windows (see `Arrival`).
+pub fn latest_arrival() -> u64 {
+    LATEST_ARRIVAL.load(Ordering::SeqCst)
 }
 
 /// Which copy sent to Windows is the latest (see `copied`).
@@ -930,10 +1045,23 @@ fn reset(stream: &TcpStream) {
 /// `current`: the clipboard generation these items belong to, if they're
 /// clipboard content (see CLIPBOARD_GENERATION).
 fn push_items(cfg: &Config, addr: SocketAddr, post_action: u32, items: &[Item], current: Option<u64>) {
+    let mut failed = Vec::new();
+    let mut why = String::new();
     for (i, item) in items.iter().enumerate() {
         if let Err(e) = push_item(cfg, addr, post_action, item, current) {
             eprintln!("[big-send] Sending {:?} ({} of {}) failed: {e}", item.1, i + 1, items.len());
+            let name = item.0.file_name().unwrap_or_default().to_string_lossy();
+            failed.push(if item.1 == BIG_PATH_IMAGE_NAME { "the full-size image".into() } else { name });
+            why = e.to_string();
         }
+    }
+    if failed.is_empty() || superseded(current) {
+        return;
+    }
+    let body = format!("Couldn't send {}: {why}", crate::notify::names(&failed));
+    match current {
+        Some(copy) => crate::notify::copy_problem(&crate::notify::TO_WINDOWS, copy, "Copy to Windows failed", &body),
+        None => crate::notify::problem("Drag to Windows failed", &body),
     }
 }
 
@@ -1127,6 +1255,13 @@ mod watcher_tests {
     }
 
     #[test]
+    fn windows_reasons_for_sending_nothing_are_readable() {
+        assert_eq!(refusal(r"C:\Users\a\My - Stuff - Folder is not supported, zip it first!"), "My - Stuff: Folder is not supported, zip it first");
+        assert_eq!(refusal(r"C:\Users\a\gone.txt not found!"), "gone.txt not found");
+        assert_eq!(refusal(r"C:\Users\a\none.txt"), "none.txt is empty");
+    }
+
+    #[test]
     fn accented_file_names_are_the_same_however_they_are_written() {
         let mut synced = from_windows(files(&["/cache/poro\u{10d}ilo.txt"]));
         assert!(!synced.is_new(files(&["/cache/poroc\u{30c}ilo.txt"])));
@@ -1137,7 +1272,7 @@ mod watcher_tests {
     fn only_the_latest_arrival_goes_on_the_clipboard() {
         // With a made-up change count; the real clipboard isn't touched.
         let count = std::cell::Cell::new(7);
-        let begin = || Arrival { id: LATEST_ARRIVAL.fetch_add(1, Ordering::SeqCst) + 1, pasteboard: count.get() };
+        let begin = || Arrival { id: LATEST_ARRIVAL.fetch_add(1, Ordering::SeqCst) + 1, pasteboard: count.get(), stretch: Some(0) };
         let write = || count.set(count.get() + 1);
         let mut writes = OwnWrites::default();
 

@@ -261,7 +261,7 @@ fn expand_capped(paths: &[std::path::PathBuf], cap: usize) -> (Vec<(std::path::P
             let name = format!("{prefix}/{}", offer_part(&path));
             let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
             match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() => out.push((path, name)),
+                Ok(m) if m.is_file() && readable(&path) => out.push((path, name)),
                 Ok(m) if m.is_dir() && !is_link => {
                     if !walk(&path, &name, cap, out, skipped) {
                         return false;
@@ -281,7 +281,7 @@ fn expand_capped(paths: &[std::path::PathBuf], cap: usize) -> (Vec<(std::path::P
         }
         let name = offer_part(path);
         match std::fs::metadata(path) {
-            Ok(m) if m.is_file() => out.push((path.clone(), name)),
+            Ok(m) if m.is_file() && readable(path) => out.push((path.clone(), name)),
             Ok(m) if m.is_dir() => {
                 walk(path, &name, cap, &mut out, &mut skipped);
             }
@@ -289,6 +289,11 @@ fn expand_capped(paths: &[std::path::PathBuf], cap: usize) -> (Vec<(std::path::P
         }
     }
     (out, skipped)
+}
+
+/// Whether a file can be opened: one that can't would arrive empty.
+fn readable(path: &std::path::Path) -> bool {
+    std::fs::File::open(path).is_ok()
 }
 
 /// How many files one offer may carry: past that, a dragged folder (the
@@ -405,10 +410,32 @@ pub fn receive_files<R: Read>(
     }
 }
 
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the transfer was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 /// The error a cancelled transfer ends with.
 pub fn cancelled_error() -> std::io::Error {
-    std::io::Error::other("the transfer was cancelled")
+    std::io::Error::other(Cancelled)
 }
+
+/// Whether a transfer ended because someone cancelled it, not because
+/// something went wrong.
+pub fn is_cancelled(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Cancelled>())
+}
+
+/// How long a failed transfer waits to hear that it was cancelled: the
+/// other side says so on the control connection and then cuts the data
+/// connection, and the two can be seen here in either order.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The transfers going on on this side, for showing their progress and
 /// cancelling them.
@@ -546,6 +573,12 @@ impl TransferGuard<'_> {
 
     /// `result`, or `cancelled_error` instead of the error a cancel caused.
     pub fn outcome<T>(&self, result: std::io::Result<T>) -> std::io::Result<T> {
+        if result.is_err() {
+            let failed = std::time::Instant::now();
+            while !self.cancelled() && failed.elapsed() < CANCEL_GRACE {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         match result {
             Err(_) if self.cancelled() => Err(cancelled_error()),
             other => other,
@@ -788,7 +821,7 @@ mod tests {
         assert!(guard.cancelled());
         // The other end sees the connection close.
         assert_eq!(server.read(&mut [0u8; 1]).unwrap(), 0);
-        assert_eq!(guard.outcome::<()>(Err(std::io::Error::other("broken pipe"))).unwrap_err().to_string(), cancelled_error().to_string());
+        assert!(is_cancelled(&guard.outcome::<()>(Err(std::io::Error::other("broken pipe"))).unwrap_err()));
         drop(guard);
         assert!(transfers.active().is_empty());
 

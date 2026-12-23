@@ -61,6 +61,7 @@ sealed class ReleaseWatch : NativeWindow
 
     readonly System.Windows.Forms.Timer _giveUp = new() { Interval = 60_000 };
     bool _watching;
+    int _ignore; // injected releases still to come
     DateTime _ignoreUntil;
 
     /// Whether the button was let go since `Start`.
@@ -77,7 +78,7 @@ sealed class ReleaseWatch : NativeWindow
     public void Start()
     {
         Released = false;
-        _ignoreUntil = default;
+        _ignore = 0;
         _giveUp.Stop();
         _giveUp.Start();
         if (!_watching) _watching = Register(RIDEV_INPUTSINK, Handle);
@@ -92,7 +93,13 @@ sealed class ReleaseWatch : NativeWindow
     /// The app is about to inject a release of its own, which raw input
     /// reports like any other: the next one within half a second isn't the
     /// user's. (If theirs comes first, the injected one counts for it.)
-    public void IgnoreNext() => _ignoreUntil = DateTime.UtcNow.AddMilliseconds(500);
+    /// Two in a row are possible.
+    public void IgnoreNext()
+    {
+        if (DateTime.UtcNow >= _ignoreUntil) _ignore = 0;
+        _ignore++;
+        _ignoreUntil = DateTime.UtcNow.AddMilliseconds(500);
+    }
 
     void Unregister()
     {
@@ -118,7 +125,7 @@ sealed class ReleaseWatch : NativeWindow
             var read = GetRawInputData(m.LParam, RID_INPUT, out var input, ref size, (uint)Marshal.SizeOf<RAWINPUTHEADER>());
             if (read != uint.MaxValue && input.Header.Type == RIM_TYPEMOUSE && (input.Mouse.ButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) != 0)
             {
-                if (DateTime.UtcNow < _ignoreUntil) _ignoreUntil = default;
+                if (_ignore > 0 && DateTime.UtcNow < _ignoreUntil) _ignore--;
                 else Released = true;
             }
         }

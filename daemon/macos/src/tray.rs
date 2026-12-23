@@ -116,23 +116,23 @@ fn open_config() {
     crate::open(&["-t", &path.to_string_lossy()]);
 }
 
-/// Saves the Windows-style keys toggle into config.json, keeping every other
+/// Saves one of the menu's switches into config.json, keeping every other
 /// field (and any the user added by hand) exactly as it was.
-fn save_windows_keys(enabled: bool) {
+fn save_switch(field: &str, on: bool) {
     let path = config::config_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return;
     };
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        eprintln!("(tray: config.json didn't parse, not saving the Windows-style keys toggle)");
+        eprintln!("(tray: config.json didn't parse, not saving {field})");
         return;
     };
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("windows_keys".to_string(), serde_json::Value::Bool(enabled));
+        obj.insert(field.to_string(), serde_json::Value::Bool(on));
     }
     if let Ok(body) = serde_json::to_string_pretty(&value) {
         if let Err(e) = config::write_whole(&path, &(body + "\n")) {
-            eprintln!("(tray: couldn't save the Windows-style keys toggle: {e})");
+            eprintln!("(tray: couldn't save {field}: {e})");
         }
     }
 }
@@ -174,9 +174,14 @@ pub fn run() {
     // The network thread loads the saved setting into ENABLED at startup;
     // read the config directly here so the checkmark is right even before
     // that has happened.
-    let windows_keys_on = config::load_config().map(|c| c.windows_keys).unwrap_or(true);
+    let config = config::load_config();
+    let windows_keys_on = config.as_ref().is_none_or(|c| c.windows_keys);
     windows_keys::ENABLED.store(windows_keys_on, Ordering::Relaxed);
     let windows_keys_item = CheckMenuItem::new("Windows-Style Keys", true, windows_keys_on, None);
+    if config.is_some_and(|c| !c.clipboard_sync) {
+        crate::clipboard::set_sync(false);
+    }
+    let clipboard_item = CheckMenuItem::new("Clipboard sync", true, crate::clipboard::sync_on(), None);
     let link_item = MenuItem::new(crate::link_line().unwrap_or_default(), false, None);
     let disconnected = crate::is_disconnected();
     let reconnect_item = MenuItem::new("Reconnect Now", !disconnected, None);
@@ -197,6 +202,7 @@ pub fn run() {
     menu.append(&disconnect_item).unwrap();
     menu.append(&PredefinedMenuItem::separator()).unwrap();
     menu.append(&windows_keys_item).unwrap();
+    menu.append(&clipboard_item).unwrap();
     menu.append(&PredefinedMenuItem::separator()).unwrap();
     menu.append(&settings_item).unwrap();
     menu.append(&edit_config_item).unwrap();
@@ -214,6 +220,7 @@ pub fn run() {
 
     let menu_channel = MenuEvent::receiver();
     let windows_keys_id = windows_keys_item.id().clone();
+    let clipboard_id = clipboard_item.id().clone();
     let edit_config_id = edit_config_item.id().clone();
     let settings_id = settings_item.id().clone();
     let reconnect_id = reconnect_item.id().clone();
@@ -230,6 +237,10 @@ pub fn run() {
         if let Event::NewEvents(_) = event {
             status_item.set_text(status_line());
             link_item.set_text(crate::link_line().unwrap_or_default());
+            // Set elsewhere too, from config.json.
+            if clipboard_item.is_checked() != crate::clipboard::sync_on() {
+                clipboard_item.set_checked(crate::clipboard::sync_on());
+            }
             // The transfer's line and Cancel in the menu, and its
             // percentage next to the icon.
             let progress = crate::companion::link().and_then(|l| mwb_protocol::companion::progress_line(&l.transfers.active(), "Windows"));
@@ -257,7 +268,12 @@ pub fn run() {
             if event.id == windows_keys_id {
                 let on = windows_keys_item.is_checked();
                 windows_keys::ENABLED.store(on, Ordering::Relaxed);
-                save_windows_keys(on);
+                save_switch("windows_keys", on);
+            } else if event.id == clipboard_id {
+                let on = clipboard_item.is_checked();
+                crate::clipboard::set_sync(on);
+                save_switch("clipboard_sync", on);
+                println!("{} [clipboard] {}, as asked from the menu bar.", crate::timestamp(), if on { "Syncing again" } else { "Paused" });
             } else if event.id == edit_config_id {
                 open_config();
             } else if event.id == settings_id {
