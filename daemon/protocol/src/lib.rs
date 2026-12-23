@@ -6,3 +6,4 @@ pub mod vk_keycode;
 pub mod drag_drop;
 pub mod companion;
 pub mod net;
+pub mod clipboard_sync;

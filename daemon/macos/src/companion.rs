@@ -10,8 +10,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use mwb_protocol::clipboard_sync::too_old_to_send;
 use mwb_protocol::companion::{self as proto, FrameWriter, Hello, Offer};
 use mwb_protocol::config::Config;
 use serde::Serialize;
@@ -33,7 +34,13 @@ pub struct Link {
     /// A file copy that couldn't be delivered (the link dropped), with the
     /// clipboard generation it was copied at: handed back to the network
     /// thread, which sends it the PowerToys way instead.
-    failed_copy: Mutex<Option<(u64, Vec<PathBuf>)>>,
+    failed_copy: Mutex<Option<FailedCopy>>,
+}
+
+struct FailedCopy {
+    generation: u64,
+    at: SystemTime,
+    paths: Vec<PathBuf>,
 }
 
 static LINK: OnceLock<Arc<Link>> = OnceLock::new();
@@ -195,6 +202,10 @@ impl Link {
 
     pub fn send<T: Serialize>(&self, frame: u32, message: &T) -> bool {
         match serde_json::to_vec(message) {
+            Ok(json) if json.len() as u64 > proto::MAX_FRAME => {
+                eprintln!("[companion] Not sending a message of {} bytes: too big.", json.len());
+                false
+            }
             Ok(json) => self.send_frame(frame, &json),
             Err(_) => false,
         }
@@ -221,10 +232,10 @@ impl Link {
     }
 
     /// The file copy `offer_files` couldn't deliver, if nothing has been
-    /// copied since.
+    /// copied since and it wasn't long ago.
     pub fn take_failed_copy(&self) -> Option<Vec<PathBuf>> {
-        let (generation, paths) = self.failed_copy.lock().unwrap().take()?;
-        (generation == crate::clipboard::generation()).then_some(paths)
+        let failed = self.failed_copy.lock().unwrap().take()?;
+        (failed.generation == crate::clipboard::generation() && !too_old_to_send(failed.at)).then_some(failed.paths)
     }
 
     /// Offers of files dragged on Windows that arrived since the last call.
@@ -265,8 +276,8 @@ impl Link {
                     // Never over a newer copy that failed too (both fail
                     // together when the link dies).
                     let mut slot = link.failed_copy.lock().unwrap();
-                    if slot.as_ref().is_none_or(|(g, _)| *g <= generation) {
-                        *slot = Some((generation, paths));
+                    if slot.as_ref().is_none_or(|f| f.generation <= generation) {
+                        *slot = Some(FailedCopy { generation, at: SystemTime::now(), paths });
                     }
                 }
             };
@@ -459,8 +470,7 @@ fn lay_out(offer: &Offer, dir: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<Path
 /// accented letters are composed (`é` as one character or as `e` plus an
 /// accent, both legal and distinct on Windows).
 fn same_name_key(path: &Path) -> String {
-    let composed = objc2_foundation::NSString::from_str(&path.to_string_lossy()).precomposedStringWithCanonicalMapping().to_string();
-    composed.to_lowercase()
+    crate::clipboard::composed(path).to_lowercase()
 }
 
 /// `parent/name`, or `parent/stem (2).ext` and so on, whichever nothing in

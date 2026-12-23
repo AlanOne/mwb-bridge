@@ -48,6 +48,7 @@ try {
     "Couldn't add the firewall rule (needs admin): allow it when Windows asks, or re-run this from an admin PowerShell."
 }
 
+$since = Get-Date
 $startup = Join-Path ([Environment]::GetFolderPath("Startup")) "$name.lnk"
 try {
     $action = New-ScheduledTaskAction -Execute $exe
@@ -71,10 +72,12 @@ Remove-Item $Staging -Recurse -Force
 # Running isn't enough: a missing .NET runtime shows its own dialog from a
 # process of the same name. The app's "Listening" log line means it's up.
 $log = Join-Path $env:LOCALAPPDATA "MwbBridgeCompanion\companion.log"
-$since = Get-Date
 for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Milliseconds 500
-    if ((Test-Path $log) -and (Get-Item $log).LastWriteTime -ge $since.AddSeconds(-1) -and (Select-String -Path $log -Pattern "Listening on port" -SimpleMatch -Quiet)) {
+    # The latest such line, if it's from this start and not an earlier run.
+    $line = if (Test-Path $log) { Select-String -Path $log -Pattern "Listening on port" -SimpleMatch | Select-Object -Last 1 }
+    $at = [datetime]::MinValue
+    if ($line -and [datetime]::TryParseExact(($line.Line -split " Listening")[0], "yyyy-MM-dd HH:mm:ss.fff", [cultureinfo]::InvariantCulture, "None", [ref]$at) -and $at -ge $since) {
         $running = Get-Process MwbBridgeCompanion -ErrorAction SilentlyContinue
         "Companion running and listening (session $($running.SessionId))."
         exit 0

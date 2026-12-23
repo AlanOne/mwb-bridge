@@ -17,8 +17,11 @@ sealed class Coordinator
 
     // Windows -> Mac drags offered to the bridge, by id: the files it fetches.
     readonly ConcurrentDictionary<ulong, (string Path, string Name)[]> _toMac = new();
-    // Mac -> Windows drags, by id.
-    readonly ConcurrentDictionary<ulong, IncomingDrop> _fromMac = new();
+    // Mac -> Windows drags and copies, by id, once their folders are laid out.
+    readonly ConcurrentDictionary<ulong, Task<IncomingDrop>> _fromMac = new();
+    // How many of each are remembered: their files are fetched or sent
+    // right away, so only the latest matter.
+    const int OffersKept = 32;
     ulong _nextId = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     // Windows -> Mac state.
@@ -153,9 +156,16 @@ sealed class Coordinator
     {
         id = (ulong)Interlocked.Increment(ref _nextId);
         _toMac[id] = files.Select(f => (f.Path, f.Name)).ToArray();
+        ForgetOldest(_toMac);
         var offer = new OfferMsg(id, files.Select(f => new FileInfoMsg(f.Name, f.Size)).ToList());
         Log.Write($"[to-mac] Offering {files.Length} file(s) to the bridge as {what} {id}: {string.Join(", ", offer.Files.Take(20).Select(f => f.Name))}{(files.Length > 20 ? ", ..." : "")}");
         return SendToBridge?.Invoke(frame, offer) == true;
+    }
+
+    /// Ids go up, so the lowest are the oldest.
+    static void ForgetOldest<T>(ConcurrentDictionary<ulong, T> offers)
+    {
+        foreach (var id in offers.Keys.OrderByDescending(id => id).Skip(OffersKept)) offers.TryRemove(id, out _);
     }
 
     /// Control came back to Windows (`version`: the bridge's protocol
@@ -238,8 +248,6 @@ sealed class Coordinator
 
     // ---- Mac -> Windows ------------------------------------------------
 
-    /// Files dragged on the Mac came to Windows: start a Windows drag of
-    /// them under the cursor while the bytes arrive.
     // ---- File copy and paste ----------------------------------------
 
     string[] _lastSetOnClipboard = Array.Empty<string>();
@@ -253,15 +261,13 @@ sealed class Coordinator
 
     /// Files copied on the Mac: put them on Windows' clipboard once they've
     /// all arrived, as if copied in Explorer.
-    public IncomingDrop RegisterCopy(OfferMsg offer)
+    public void RegisterCopy(OfferMsg offer)
     {
-        var drop = IncomingDrop.Create(offer, IncomingDrop.CopiesRoot);
-        _fromMac[offer.Id] = drop;
         // A slow copy mustn't land over anything copied since, on the Mac
         // (a later copy from it) or here.
         var mine = Interlocked.Increment(ref _macCopies);
         var clipboardAt = _copyGeneration;
-        drop.Completed = () => Post(() =>
+        LayOut(offer, IncomingDrop.CopiesRoot, drop => drop.Completed = () => Post(() =>
         {
             if (mine != Interlocked.Read(ref _macCopies) || clipboardAt != _copyGeneration)
             {
@@ -280,8 +286,7 @@ sealed class Coordinator
             {
                 Log.Write($"[copy] Couldn't put the files copied on the Mac on the clipboard: {e.Message}");
             }
-        });
-        return drop;
+        }));
     }
 
     /// The Windows clipboard changed: if it's a file copy made here, offer
@@ -335,14 +340,35 @@ sealed class Coordinator
         });
     }
 
-    public IncomingDrop Register(OfferMsg offer)
-    {
-        var drop = IncomingDrop.Create(offer);
-        _fromMac[offer.Id] = drop;
-        return drop;
-    }
+    /// Files dragged on the Mac came to Windows: start a Windows drag of
+    /// them under the cursor while the bytes arrive.
+    public void RegisterDrag(OfferMsg offer) =>
+        LayOut(offer, IncomingDrop.Root, drop => Post(() => StartWhenLeftoverEnded(drop, waiting: false)));
 
-    public void OnOfferToWindows(IncomingDrop drop) => StartWhenLeftoverEnded(drop, waiting: false);
+    /// Lays an offer's folders out on disk, off the control connection's
+    /// thread (a big offer takes seconds), then runs `ready`. The offer is
+    /// known by its id at once, so its files' data connection waits for this
+    /// rather than finding nothing.
+    void LayOut(OfferMsg offer, string root, Action<IncomingDrop> ready)
+    {
+        _fromMac[offer.Id] = Task.Run(() =>
+        {
+            try
+            {
+                var drop = IncomingDrop.Create(offer, root);
+                // Cancelled before it was even registered.
+                if (Transfers.WasCancelled(offer.Id)) drop.Cancelled = true;
+                ready(drop);
+                return drop;
+            }
+            catch (Exception e)
+            {
+                Log.Write($"[to-windows] Couldn't take offer {offer.Id} from the bridge: {e.Message}");
+                throw;
+            }
+        });
+        ForgetOldest(_fromMac);
+    }
 
     /// A drag from the Mac usually arrives right as Windows' leftover drag
     /// (one that went to the Mac before) is being ended: until that drag
@@ -520,9 +546,10 @@ sealed class Coordinator
         t.Start();
     }
 
+    /// Also reaches an offer that's still being laid out.
     public void OnCancel(ulong id)
     {
-        if (_fromMac.TryGetValue(id, out var drop)) drop.Cancelled = true;
+        FromMac(id)?.ContinueWith(t => t.Result.Cancelled = true, TaskContinuationOptions.OnlyOnRanToCompletion);
     }
 
     /// After a disconnect mid-catch: once the parked cursor moves (Windows
@@ -564,7 +591,9 @@ sealed class Coordinator
         poll.Start();
     }
 
-    public IncomingDrop? FromMac(ulong id) => _fromMac.TryGetValue(id, out var d) ? d : null;
+    /// An offer from the Mac, which completes once it's laid out; null if
+    /// it isn't known (yet).
+    public Task<IncomingDrop>? FromMac(ulong id) => _fromMac.TryGetValue(id, out var d) ? d : null;
 
     public void OnBridgeDisconnected()
     {
@@ -581,7 +610,7 @@ sealed class Coordinator
             WaitForControlThenEnd(_catchSession, Cursor.Position);
         }
         else if (_catching) HideCatcher();
-        foreach (var drop in _fromMac.Values) drop.Cancelled = true;
+        foreach (var id in _fromMac.Keys) OnCancel(id);
         // No INACTIVE will come to settle an owed release: let go once
         // Windows has control again (the parked cursor moves).
         _bridgeActive = false;
@@ -614,7 +643,10 @@ sealed class IncomingDrop
     public string[] TopLevel { get; }
     /// All the files' bytes together, for the transfer's progress.
     public long Total { get; }
+    /// The folder of its own everything is in.
+    readonly string _dir;
     readonly bool[] _done;
+    int _missing; // how many of _done are still false
     public volatile bool Cancelled;
     public volatile bool Failed;
     // Both under _done's lock: the last file can arrive (network thread)
@@ -622,15 +654,17 @@ sealed class IncomingDrop
     bool _saveToDesktop;
     bool _saved;
 
-    public bool IsComplete { get { lock (_done) return _done.All(d => d); } }
+    public bool IsComplete { get { lock (_done) return _missing == 0; } }
 
-    IncomingDrop(ulong id, string[] paths, string[] topLevel, long total)
+    IncomingDrop(ulong id, string dir, string[] paths, string[] topLevel, long total)
     {
         Id = id;
+        _dir = dir;
         Total = total;
         Paths = paths;
         TopLevel = topLevel;
         _done = new bool[paths.Length];
+        _missing = paths.Length;
     }
 
     public static string Root { get; } = Path.Combine(Path.GetTempPath(), "MwbBridgeCompanion", "drops");
@@ -639,21 +673,35 @@ sealed class IncomingDrop
     /// Runs (on a network thread) once every file has arrived.
     public Action? Completed { get; set; }
 
-    public static IncomingDrop Create(OfferMsg offer, string? root = null)
+    public static IncomingDrop Create(OfferMsg offer, string root)
     {
         PruneSoon();
-        var dir = Path.Combine(root ?? Root, offer.Id.ToString());
+        var dir = Path.Combine(root, offer.Id.ToString());
         Directory.CreateDirectory(dir);
         var (files, top) = Names.Layout(offer.Files.Select(f => f.Name));
         var paths = files.Select(f => Path.Combine(dir, f)).ToArray();
-        // Empty placeholders, so the drag can start before the bytes arrive.
-        foreach (var p in paths)
+        var topLevel = top.Select(t => Path.Combine(dir, t)).ToArray();
+        // What the drag hands on has to exist when it starts, before the
+        // bytes arrive: the folders, and empty placeholders for loose files.
+        // Files inside folders are created as they arrive.
+        foreach (var d in paths.Select(p => Path.GetDirectoryName(p)!).Distinct()) Directory.CreateDirectory(d);
+        foreach (var p in topLevel)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(p)!);
-            File.WriteAllBytes(p, Array.Empty<byte>());
+            if (!Directory.Exists(p)) File.WriteAllBytes(p, Array.Empty<byte>());
         }
         var total = offer.Files.Aggregate(0L, (sum, f) => sum + (long)Math.Min(f.Size, (ulong)long.MaxValue / 2));
-        return new IncomingDrop(offer.Id, paths, top.Select(t => Path.Combine(dir, t)).ToArray(), total);
+        return new IncomingDrop(offer.Id, dir, paths, topLevel, total);
+    }
+
+    /// Its files won't all arrive (cancelled, or the connection dropped):
+    /// a drag of them ends without a drop, and what did arrive goes.
+    public void Fail()
+    {
+        Failed = true;
+        // All here after all: it may be on the clipboard or dropped already.
+        if (IsComplete) return;
+        try { Directory.Delete(_dir, recursive: true); }
+        catch (Exception e) { Log.Write($"[to-windows] {Id}: couldn't delete what arrived of it: {e.Message}"); }
     }
 
     public void FileDone(int index)
@@ -661,8 +709,9 @@ sealed class IncomingDrop
         bool all;
         lock (_done)
         {
+            if (_done[index]) return;
             _done[index] = true;
-            all = _done.All(d => d);
+            all = --_missing == 0;
         }
         if (all)
         {
@@ -682,7 +731,7 @@ sealed class IncomingDrop
     {
         lock (_done)
         {
-            if (!_saveToDesktop || _saved || !_done.All(d => d)) return;
+            if (!_saveToDesktop || _saved || _missing > 0) return;
             _saved = true;
         }
         try
@@ -751,16 +800,27 @@ sealed class IncomingDrop
     /// after the drop, so they aren't deleted right away.
     public static void PruneOld()
     {
-        try
+        foreach (var root in new[] { Root, CopiesRoot })
         {
-            foreach (var d in new[] { Root, CopiesRoot }.Where(Directory.Exists).SelectMany(Directory.GetDirectories))
+            string[] folders;
+            try { folders = Directory.Exists(root) ? Directory.GetDirectories(root) : Array.Empty<string>(); }
+            catch (Exception e)
             {
-                if (DateTime.Now - Directory.GetLastWriteTime(d) > TimeSpan.FromDays(1)) Directory.Delete(d, recursive: true);
+                Log.Write($"Couldn't look through {root}: {e.Message}");
+                continue;
             }
-        }
-        catch (Exception e)
-        {
-            Log.Write($"Couldn't prune old drops: {e.Message}");
+            foreach (var d in folders)
+            {
+                // One still open in some app mustn't keep the others.
+                try
+                {
+                    if (DateTime.Now - Directory.GetLastWriteTime(d) > TimeSpan.FromDays(1)) Directory.Delete(d, recursive: true);
+                }
+                catch (Exception e)
+                {
+                    Log.Write($"Couldn't prune {d}: {e.Message}");
+                }
+            }
         }
     }
 }

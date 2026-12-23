@@ -72,8 +72,10 @@ pub const DONE: u32 = 13;
 
 /// Bytes per `FILE_CHUNK` frame.
 pub const CHUNK_SIZE: usize = 1 << 20;
-/// Biggest frame accepted, so a corrupt length can't allocate gigabytes.
-const MAX_FRAME: u64 = 4 << 20;
+/// Biggest frame accepted, so a corrupt length can't allocate gigabytes, and
+/// sent. Room for an offer of `MAX_OFFER_FILES` with long names. (4 MiB
+/// before 2026-12-23, so an older companion drops the link on a huge one.)
+pub const MAX_FRAME: u64 = 32 << 20;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
@@ -179,6 +181,9 @@ fn padded(len: usize) -> usize {
 
 impl<S: Write> FrameWriter<S> {
     pub fn write_frame(&mut self, frame_type: u32, payload: &[u8]) -> std::io::Result<()> {
+        if payload.len() as u64 > MAX_FRAME {
+            return Err(std::io::Error::other(format!("a message of {} bytes is too big to send", payload.len())));
+        }
         let mut buf = vec![0u8; 16 + padded(payload.len())];
         buf[0..4].copy_from_slice(&frame_type.to_le_bytes());
         buf[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
@@ -325,6 +330,7 @@ pub fn top_level_count(offer: &Offer) -> usize {
 /// header, its bytes, an end, then `DONE`. `progress` gets the number of
 /// bytes of each chunk once it's sent.
 pub fn send_files<S: Write>(writer: &mut FrameWriter<S>, files: &[(std::path::PathBuf, String)], mut progress: impl FnMut(u64)) -> std::io::Result<()> {
+    let mut buf = vec![0u8; CHUNK_SIZE];
     for (index, (path, name)) in files.iter().enumerate() {
         // A file that went away (or can't be read) since the offer goes
         // empty, so the others still arrive at their indexes.
@@ -340,7 +346,6 @@ pub fn send_files<S: Write>(writer: &mut FrameWriter<S>, files: &[(std::path::Pa
             }
         };
         writer.write_json(FILE_HEADER, &FileHeader { index: index as u32, name: name.clone(), size })?;
-        let mut buf = vec![0u8; CHUNK_SIZE];
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
@@ -382,10 +387,12 @@ pub fn receive_files<R: Read>(
                 progress(body.len() as u64);
             }
             FILE_END => {
-                let Some((file, received, header)) = current.take() else {
+                // Closed, not flushed to disk: a flush per file made folders
+                // of small files some 50 times slower, and other programs
+                // see the whole file either way.
+                let Some((_, received, header)) = current.take() else {
                     return Err(std::io::Error::other("file end before its header"));
                 };
-                file.sync_all()?;
                 // Changed size since it was offered (a log still being
                 // written): kept as it came, and the rest still arrive.
                 if received != header.size {
@@ -708,6 +715,17 @@ mod tests {
         assert_eq!(br.read_frame().unwrap(), (ACTIVE, vec![]));
         let offer: Offer = ar.read_json(OFFER_TO_MAC).unwrap();
         assert_eq!(offer.files[0].name, "a b.txt");
+    }
+
+    #[test]
+    fn a_full_offer_with_long_names_fits_in_a_frame() {
+        let name = "a folder with a long name/".repeat(10);
+        let offer = Offer { id: 1, files: (0..MAX_OFFER_FILES).map(|i| FileInfo { name: format!("{name}{i}.jpg"), size: 1 << 30 }).collect() };
+        let ((mut aw, _ar), (_bw, mut br)) = pair();
+        let sender = std::thread::spawn(move || aw.write_json(OFFER_TO_WINDOWS, &offer).unwrap());
+        let received: Offer = br.read_json(OFFER_TO_WINDOWS).unwrap();
+        sender.join().unwrap();
+        assert_eq!(received.files.len(), MAX_OFFER_FILES);
     }
 
     #[test]

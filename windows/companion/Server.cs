@@ -84,9 +84,19 @@ sealed class Server
                 _control.WriteJson(type, message);
                 return true;
             }
+            catch (ArgumentException e)
+            {
+                // Refused before any of it went out.
+                Log.Write($"Not sent to the bridge: {e.Message}");
+                return false;
+            }
             catch (Exception e)
             {
-                Log.Write($"Sending to the bridge failed: {e.Message}");
+                // Part of the message may have gone out, and nothing after
+                // it could be decrypted: end the connection (RunControl
+                // cleans up), the bridge makes a new one.
+                Log.Write($"Sending to the bridge failed, ending the connection: {e.Message}");
+                _control.Dispose();
                 return false;
             }
         }
@@ -165,29 +175,10 @@ sealed class Server
                         _coordinator.Post(() => _coordinator.OnInactive(inactive, hello.Version));
                         break;
                     case Frames.OfferToWindows:
-                        // Registered here, not on the UI thread, so the
-                        // files' data connection can't arrive before it. A
-                        // drop that can't be laid out on disk fails alone,
-                        // not the whole connection.
-                        try
-                        {
-                            var drop = _coordinator.Register(FrameConnection.Parse<OfferMsg>(body));
-                            _coordinator.Post(() => _coordinator.OnOfferToWindows(drop));
-                        }
-                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
-                        {
-                            Log.Write($"[to-windows] Couldn't take a drag from the bridge: {e.Message}");
-                        }
+                        _coordinator.RegisterDrag(FrameConnection.Parse<OfferMsg>(body));
                         break;
                     case Frames.ClipboardToWindows:
-                        try
-                        {
-                            _coordinator.RegisterCopy(FrameConnection.Parse<OfferMsg>(body));
-                        }
-                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
-                        {
-                            Log.Write($"[copy] Couldn't take files copied on the bridge: {e.Message}");
-                        }
+                        _coordinator.RegisterCopy(FrameConnection.Parse<OfferMsg>(body));
                         break;
                     case Frames.Cancel:
                         // Its transfer is cut here, at once; its drag (if
@@ -268,13 +259,16 @@ sealed class Server
         else if (op == "put")
         {
             // The offer comes over the control connection; give it a moment.
-            IncomingDrop? drop = null;
-            for (var i = 0; i < 40 && (drop = _coordinator.FromMac(id)) == null; i++) Thread.Sleep(50);
-            if (drop == null) throw new IOException($"no drag {id} to receive");
+            Task<IncomingDrop>? offer = null;
+            for (var i = 0; i < 40 && (offer = _coordinator.FromMac(id)) == null; i++) Thread.Sleep(50);
+            if (offer == null) throw new IOException($"no drag {id} to receive");
+            // However long its folders take to lay out: the bridge's
+            // sending just waits.
+            var drop = offer.GetAwaiter().GetResult();
             var transfer = Transfers.Begin(id, false, drop.Total, client.Close);
             if (transfer == null)
             {
-                drop.Failed = true;
+                drop.Fail();
                 throw new IOException($"transfer {id} was cancelled");
             }
             try
@@ -283,12 +277,12 @@ sealed class Server
             }
             catch (Exception) when (transfer.Cancelled)
             {
-                drop.Failed = true;
+                drop.Fail();
                 throw new IOException($"transfer {id} was cancelled");
             }
             catch
             {
-                drop.Failed = true;
+                drop.Fail();
                 throw;
             }
             finally

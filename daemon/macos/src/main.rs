@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use mwb_protocol::channel::{Channel, Purpose, Role};
+use mwb_protocol::clipboard_sync::too_old_to_send;
 use mwb_protocol::config::{self, Config};
 use mwb_protocol::drag_drop::{DragAction, DragDropState};
 use mwb_protocol::input_handling::{handle_keyboard, handle_mouse, release_keys, KeyboardState, LockComboDetector, MouseState, ScreenEdge, LLKHF_UP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
@@ -34,7 +35,7 @@ use mwb_protocol::mwb_protocol::*;
 use rand::RngExt;
 
 use cg_input::CgInput;
-use clipboard::{ClipboardEvent, ClipboardShared, Outbound};
+use clipboard::{ClipboardEvent, ClipboardShared, LocalCopy, Outbound};
 use drag_out::DragOut;
 
 // Same 5-minute idle-tolerant timeout the Linux build settled on after
@@ -219,7 +220,7 @@ fn run_session(
     stream: &mut TcpStream,
     mut cg: Option<&mut CgInput>,
     cfg: &Config,
-    clipboard: Option<(&Receiver<ClipboardEvent>, &ClipboardShared)>,
+    clipboard: Option<(&Receiver<LocalCopy>, &ClipboardShared)>,
     handshook: &mut bool,
 ) -> std::io::Result<()> {
     // A peer that vanished (sleep, cable, Windows crash) is noticed within
@@ -329,11 +330,24 @@ fn run_session(
                 }
             }
         }
-        if let Some((clip_rx, shared)) = clipboard.as_ref() {
+        // Not before the handshake is done: what's copied here is only for
+        // a PC that proved it has the key.
+        if *handshook && let Some((clip_rx, shared)) = clipboard.as_ref() {
             let mut latest = None;
-            while let Ok(ev) = clip_rx.try_recv() {
-                latest = Some(ev); // coalesce rapid successive changes to the last one
+            while let Ok(copy) = clip_rx.try_recv() {
+                latest = Some(copy); // coalesce rapid successive changes to the last one
             }
+            if latest.is_some() {
+                // Whatever an older copy still has waiting is stale now.
+                clipboard::copied();
+            }
+            let mut latest = match latest {
+                Some(copy) if too_old_to_send(copy.at) => {
+                    println!("{} [clipboard] Not sending what was copied here while disconnected: that was a while ago.", timestamp());
+                    None
+                }
+                copy => copy.map(|c| c.event),
+            };
             // A file copy the companion couldn't deliver: PowerToys then.
             let mut powertoys_only = false;
             if latest.is_none()
@@ -342,10 +356,6 @@ fn run_session(
                 println!("{} [file-copy] The companion couldn't take the copy, sending it the PowerToys way.", timestamp());
                 latest = Some(ClipboardEvent::Files(paths));
                 powertoys_only = true;
-            }
-            if latest.is_some() {
-                // Whatever an older copy still has waiting is stale now.
-                clipboard::copied();
             }
             match latest {
                 Some(ClipboardEvent::Text(text)) => {
@@ -581,12 +591,8 @@ fn run_session(
                 clipboard_kind = Some(package_type);
             }
             PACKAGE_TYPE_CLIPBOARD_DATA_END => {
-                if let Some((_, shared)) = clipboard.as_ref() {
-                    match clipboard_kind {
-                        Some(PACKAGE_TYPE_CLIPBOARD_TEXT) => clipboard::apply_incoming_clipboard_text(&clipboard_buf, shared),
-                        Some(PACKAGE_TYPE_CLIPBOARD_IMAGE) => clipboard::apply_incoming_clipboard_image(&clipboard_buf, shared),
-                        _ => {}
-                    }
+                if let (Some((_, shared)), Some(kind)) = (clipboard.as_ref(), clipboard_kind) {
+                    clipboard::apply_small(kind, std::mem::take(&mut clipboard_buf), shared);
                 }
                 clipboard_buf.clear();
                 clipboard_kind = None;
@@ -605,8 +611,9 @@ fn run_session(
                     let cfg = cfg.clone();
                     let shared = (*shared).clone();
                     let peer_addr = stream.peer_addr().ok();
+                    let arrival = clipboard::Arrival::begin();
                     std::thread::spawn(move || {
-                        if let Err(e) = clipboard::pull_from_windows(&cfg, peer_addr, &shared) {
+                        if let Err(e) = clipboard::pull_from_windows(&cfg, peer_addr, &shared, arrival) {
                             eprintln!("(clipboard: big-path pull failed: {e})");
                         }
                     });
@@ -833,7 +840,7 @@ fn offer_to_companion(link: &std::sync::Arc<companion::Link>, cg: &mut CgInput, 
 fn run_client(
     cfg: &Config,
     cg: &mut CgInput,
-    clip_rx: &Receiver<ClipboardEvent>,
+    clip_rx: &Receiver<LocalCopy>,
     clip_shared: &ClipboardShared,
     handshook: &mut bool,
     connected: &mut Option<Instant>,
@@ -1033,7 +1040,7 @@ fn network_thread(cfg: Config) {
 
     companion::start(active.clone(), current_peer);
     let clip_shared = ClipboardShared::new();
-    let (clip_tx, clip_rx) = mpsc::channel::<ClipboardEvent>();
+    let (clip_tx, clip_rx) = mpsc::channel::<LocalCopy>();
     {
         let clip_shared = clip_shared.clone();
         std::thread::spawn(move || clipboard::run_clipboard_watcher(clip_tx, clip_shared));

@@ -8,7 +8,9 @@ static class Log
 
     public static void Write(string message)
     {
-        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}";
+        // The same on every PC: setup.ps1 reads it, and some regions write
+        // times with dots.
+        var line = $"{DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture)} {message}";
         lock (Lock)
         {
             try

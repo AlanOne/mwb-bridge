@@ -122,6 +122,8 @@ only, not yet live-tested):
 - **Windows-style keys** look up the focused app at most every half
   second (and again after any click or app switch), instead of an
   Accessibility query on most modifier presses.
+- **Clipboard content from Windows** is decoded and put on the clipboard
+  on a thread of its own, so a big image doesn't hold up the mouse.
 - **The clipboard watcher** only reads the clipboard when it has changed,
   instead of converting an image on the clipboard to pixels every half
   second. On Linux, `wl-paste --watch` replaces spawning up to three
@@ -226,8 +228,23 @@ live-tested on the Mac 2026-11-24 (Linux type-checked only):
 `~/Library/Caches/mwb-mac-bridge/received-files/` and put on the clipboard
 as a file, so pasting in Finder copies them out. Without the companion,
 one file per copy, 100MB max, no folders — real MWB's own limits; the
-companion (below) lifts all three. A later file with the same name
-overwrites the earlier one.
+companion (below) lifts all three. Each copy gets a folder of its own in
+there (`copies/`), so a later file with the same name doesn't replace one
+that's still on the clipboard, and folders older than a day are deleted
+(not yet live-tested).
+
+**What counts as a new copy** (both bridges, unit-tested only, not yet
+live-tested):
+- Copying again here what last came from Windows is sent now. It used to
+  be taken for an echo of Windows' own copy, so Windows kept whatever it
+  had copied since.
+- A copy made while no PC is connected goes out at the next connect only
+  if it's less than 30 seconds old (a short network drop). It used to go
+  to the next PC that connected, however old it was.
+- A file from Windows with accented letters in its name (`č`, `š`, `ž`) no
+  longer goes straight back to Windows from the Mac.
+- Something big that takes a while to arrive from Windows no longer lands
+  over anything copied since, on either side.
 
 **Dragging a file between machines** (live-tested both ways 2026-11-23): drag a file
 in Explorer or Finder across the screen edge and let go on the other
@@ -285,6 +302,12 @@ saves a drop to `Desktop\MouseWithoutBorders\`. With it:
   files copied in Finder on Windows' clipboard, all of them, as soon as
   they've arrived. PowerToys only sends one file per copy, up to 100MB.
 - No size limit per file.
+- **Folders of many small files** are written without flushing each file
+  to disk, on both sides: 1,000 files of 8 KB took 4.8 seconds to save on
+  the Mac and now take 0.1 (measured on one machine 2026-12-23, not yet
+  live-tested between two). A big offer (up to 50,000 files) no longer
+  runs into the time the PC allows for laying it out, or into the size
+  limit of the message that lists it.
 - **Folders** go through it too, both ways, dragged or copied (live-tested
   2026-11-24): each folder arrives whole,
   with its subfolders, and the drop or paste hands on the folder itself.
@@ -299,7 +322,8 @@ saves a drop to `Desktop\MouseWithoutBorders\`. With it:
   tooltip say the same as the Mac's. Both
   menus then have "Cancel Transfer", which stops it on both sides: a drag
   of it ends without a drop, a copy never reaches the clipboard, and the
-  part that arrived is deleted.
+  part that arrived is deleted (on the PC only since 2026-12-23, also
+  when the connection drops; not yet live-tested).
 
 Setup:
 1. Untick "Transfer copied files to the remote machine's clipboard" under
@@ -540,8 +564,9 @@ exact echo of it.
 ## Files
 
 Copying a file on Windows makes it show up here as a real, pasteable
-clipboard entry (a `text/uri-list` pointing at a copy of it under
-`~/.cache/omarchy-mwb-bridge-files/`) — tested end-to-end including an
+clipboard entry (a `text/uri-list` pointing at a copy of it in a folder of
+its own under `~/.cache/omarchy-mwb-bridge-files/copies/`, deleted after a
+day) — tested end-to-end including an
 actual paste into a file manager. The reverse direction (copying a file
 here so it pastes on Windows) only gets halfway: it's correctly announced
 to Windows, but a real PowerToys install won't actually come fetch it — see

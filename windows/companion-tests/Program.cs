@@ -58,6 +58,20 @@ await sent;
 Check(sentBytes == big.Length && receivedBytes == big.Length, "progress counts every byte, both ways");
 Check(File.Exists(Path.Combine(dir, "got-gone.txt")) && new FileInfo(Path.Combine(dir, "got-gone.txt")).Length == 0, "a file gone since the offer arrives empty, keeping the others' places");
 Check(File.ReadAllBytes(Path.Combine(dir, "got-big.bin")).SequenceEqual(big), "a file bigger than a chunk arrives intact");
+
+// A transfer that breaks off leaves its file closed, so it can be deleted.
+client.WriteJson(Frames.FileHeader, new FileHeaderMsg(0, "part.bin", 10));
+client.WriteFrame(Frames.FileChunk, new byte[] { 1, 2, 3 });
+client.WriteFrame(Frames.Active, ReadOnlySpan<byte>.Empty);
+var broke = false;
+try { server.ReceiveFiles(h => Path.Combine(dir, "got-" + h.Name), _ => { }); } catch (IOException) { broke = true; }
+var closed = true;
+try { using var again = new FileStream(Path.Combine(dir, "got-part.bin"), FileMode.Open, FileAccess.ReadWrite, FileShare.None); } catch (IOException) { closed = false; }
+Check(broke && closed, "a transfer that breaks off closes its file");
+var tooBig = false;
+try { client.WriteFrame(Frames.OfferToMac, new byte[Frames.MaxFrameSize + 1]); } catch (ArgumentException) { tooBig = true; }
+client.WriteFrame(Frames.Active, ReadOnlySpan<byte>.Empty);
+Check(tooBig && server.ReadFrame().Type == Frames.Active, "a message over the limit is refused before any of it goes out");
 Check(File.Exists(Path.Combine(dir, "got-empty.txt")) && new FileInfo(Path.Combine(dir, "got-empty.txt")).Length == 0, "an empty file arrives");
 Check(done.SequenceEqual(new[] { 0, 1, 2 }), "each file is reported done, in order");
 // Offered at 10 bytes, only 5 left by the time it's sent: kept, and the next still arrives.

@@ -467,9 +467,11 @@ the 50ms tick.
 Applying Windows' clipboard to the Linux clipboard, then having our own poll
 loop immediately notice that same content moments later and try to bounce it
 right back, is a real risk with two independently-polled clipboards feeding
-one one connection. Guarded by recording the exact text just applied
-(`last_applied`, shared via `Arc<Mutex<..>>` between the receive and poll
-sides) and skipping a send when new local content matches it exactly.
+one one connection. Guarded by recording what is about to be applied
+(`mwb_protocol::clipboard_sync::Synced`, shared between the receive and
+watcher sides) and skipping a send when the watcher finds exactly that. It
+only counts as the echo the first time and for 5 seconds after: copying the
+same thing again later is a new copy, since Windows may have moved on.
 
 Each outgoing package needs its own distinct, incrementing `Id` — the DATA
 struct's own doc comment for that field ("used for dedup on the receive

@@ -31,7 +31,9 @@ static class Frames
     public const uint Done = 13;
 
     public const int ChunkSize = 1 << 20;
-    const ulong MaxFrame = 4 << 20;
+    /// Room for an offer of Names.MaxOfferFiles with long names. (4 MiB
+    /// before 2026-12-23, so an older bridge drops the link on a huge one.)
+    const ulong MaxFrame = 32 << 20;
 
     public static readonly JsonSerializerOptions Json = new()
     {
@@ -170,6 +172,7 @@ sealed class FrameConnection : IDisposable
 
     public void WriteFrame(uint type, ReadOnlySpan<byte> payload)
     {
+        if ((ulong)payload.Length > Frames.MaxFrameSize) throw new ArgumentException($"a message of {payload.Length} bytes is too big to send");
         var buf = new byte[16 + Frames.Padded(payload.Length)];
         BitConverter.GetBytes(type).CopyTo(buf, 0);
         BitConverter.GetBytes((ulong)payload.Length).CopyTo(buf, 8);
@@ -236,10 +239,18 @@ sealed class FrameConnection : IDisposable
         WriteFrame(Frames.Done, ReadOnlySpan<byte>.Empty);
     }
 
+    /// The file being written, closed however the transfer ends (so what
+    /// arrived of a failed one can be deleted).
+    sealed class OpenFile : IDisposable
+    {
+        public FileStream? Stream;
+        public void Dispose() { Stream?.Dispose(); Stream = null; }
+    }
+
     /// Receives what SendFiles sends; file `index` goes to `dest(header)`.
     public void ReceiveFiles(Func<FileHeaderMsg, string> dest, Action<int> fileDone, Action<long>? progress = null)
     {
-        FileStream? current = null;
+        using var open = new OpenFile();
         FileHeaderMsg? header = null;
         ulong received = 0;
         while (true)
@@ -249,20 +260,21 @@ sealed class FrameConnection : IDisposable
             {
                 case Frames.FileHeader:
                     header = Parse<FileHeaderMsg>(body);
-                    current = new FileStream(dest(header), FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                    open.Stream = new FileStream(dest(header), FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
                     received = 0;
                     break;
                 case Frames.FileChunk:
-                    if (current == null) throw new IOException("file data before its header");
-                    current.Write(body);
+                    if (open.Stream == null) throw new IOException("file data before its header");
+                    open.Stream.Write(body);
                     received += (ulong)body.Length;
                     progress?.Invoke(body.Length);
                     break;
                 case Frames.FileEnd:
-                    if (current == null || header == null) throw new IOException("file end before its header");
-                    current.Flush(true);
-                    current.Dispose();
-                    current = null;
+                    if (open.Stream == null || header == null) throw new IOException("file end before its header");
+                    // Closed, not flushed to disk: a flush per file makes
+                    // folders of small files very slow, and other programs
+                    // see the whole file either way.
+                    open.Dispose();
                     // Changed size since it was offered: kept as it came,
                     // and the rest still arrive.
                     if (received != header.Size) Log.Write($"{header.Name} arrived with {received} of {header.Size} bytes (it changed while being sent).");
