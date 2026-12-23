@@ -89,5 +89,6 @@ files to be sent, and names too long for the disk.
 - [x] `ClipboardAsk`, several PCs, diagnostics, handing control back, and
       a companion client for file copies. Drag-and-drop on Wayland stays a
       separate project. Tested in a container against a stand-in for Windows
-      (`daemon/linux/live-test/run.sh`), not yet on the Omarchy machine or
-      with a real PC.
+      (`daemon/linux/live-test/run.sh`), then live-tested on the Omarchy
+      machine with a real v0.103 PC the same day. File copies and v0.102
+      are still container-tested only.

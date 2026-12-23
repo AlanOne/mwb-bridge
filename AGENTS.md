@@ -191,16 +191,18 @@ From `daemon/`:
   skips the unit tests. Extend it with every Linux change. It isn't
   Hyprland or a real PC, so say "tested in a container" for what it covers
   and "type-checked only" for the rest until tried on the Omarchy machine.
+  That one has no SSH, so Alan updates it (`git pull`, build, restart the
+  service).
 
 ## Linux gaps compared with macOS
 
 Most work since early November 2026 went into the macOS build. On Linux:
 
-- **Nothing since early November 2026 has run against a real PC.** The
-  v0.102 and v0.103 encryption, answering `ClipboardAsk`, several Windows
-  PCs, file copies through the companion and handing control back when the
-  service stops are only tested in a container against a stand-in
-  (2026-12-23). Try them on the Omarchy machine first.
+- **Partly live-tested.** It runs end to end with a real v0.103 PC and
+  next to the Mac (2026-12-23), and connects to the companion. Only tested
+  in a container against a stand-in so far: v0.102, file copies through the
+  companion, answering `ClipboardAsk`, moving between several Windows PCs,
+  and handing control back when the service stops.
 - **No drag-and-drop** in either direction. On Wayland this needs a real
   drag source under the cursor, which is the hardest item here.
 - **Plain text only.** The Mac syncs HTML and RTF next to the text both

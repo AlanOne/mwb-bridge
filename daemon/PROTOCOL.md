@@ -306,10 +306,13 @@ every packet**, not just the first one.
   with no file involved) both sync automatically either direction, small
   ones inline and larger ones (screenshots routinely exceed the small-path
   threshold) over the big-path connection.
-- **File copy/paste, Windows -> Omarchy only** (big-path, see below) —
+- **File copy/paste, Windows -> Omarchy** (big-path, see below) —
   copying a file on Windows lands as a real, pasteable clipboard entry
-  here. The reverse direction is a confirmed architectural dead end
-  against a real, unmodified PowerToys install, not a bug — see below.
+  here. The reverse direction goes by `ClipboardAsk` (see that section):
+  confirmed live with a file dragged from the Mac, on Linux only against a
+  stand-in so far.
+- **v0.103's encryption**, input on both builds (the Mac 2026-12-22, Linux
+  2026-12-23).
 - **Locking both machines** via MWB's own `HotKeyLockMachine` double-tap
   (see below) — no new packet type, just recognizing a distinctively fast
   Keyboard-packet burst.
@@ -742,8 +745,8 @@ never a connection. **Confirmed live 2026-11-23:** a Finder file dragged to
 Windows drew a `ClipboardAsk` with `PostAction` 1 (Desktop) about a second
 after the drop, and the pushed file arrived. Both builds answer it
 (`push_to_windows`, on `protocol/src/big_path.rs`): on the Mac Windows has
-been seen fetching big images this way too, Linux is only tested against a
-stand-in so far. The Windows receiver stops at
+been seen fetching big images this way too, on Linux it's only tested
+against a stand-in so far. The Windows receiver stops at
 the header's size, needing the 1..=32 bytes of zero padding real MWB
 always sends after the body (`push_padding_len`) or the socket closing
 (v0.102; v0.103+ needs the end marker instead).

@@ -30,7 +30,7 @@ extra side buttons like a Logitech MX Master's back/forward, vertical and
 horizontal scroll) and keyboard both forward, via either edge-crossing or
 the `Ctrl+Alt+F1`-style hotkey switch, plain-text and image clipboard
 content syncs both ways automatically, copying a file on Windows makes it
-pasteable here too, copying one here is new again (see **Known bugs**),
+pasteable here too and the other way round (see **Files** below),
 double-tapping Windows' own lock hotkey locks this machine too, and it runs
 as an auto-starting, auto-reconnecting systemd user service. See **Known
 bugs** below for current rough edges.
@@ -42,9 +42,9 @@ the v0.103 version and pick the right one per connection, so several PCs
 don't have to update on the same day. With a PowerToys older than v0.102
 the connection opens but nothing decrypts. On v0.103, input from a real PC
 is live-tested on the Mac (2026-12-22), files and big clipboard content
-only against Microsoft's own stream class so far. The Linux build has only
-spoken either version with a stand-in for Windows in a container
-(2026-12-23), not yet with a real PC. See `daemon/PROTOCOL.md` for the details.
+only against Microsoft's own stream class so far. The Linux build is
+live-tested end to end with a real v0.103 PC (2026-12-23), v0.102 only
+against a stand-in for Windows in a container. See `daemon/PROTOCOL.md` for the details.
 
 ## Known bugs
 
@@ -57,12 +57,6 @@ spoken either version with a stand-in for Windows in a container
   in ways that aren't derivable from the VK code alone (see
   `daemon/PROTOCOL.md`'s keyboard-layout section for how to work out a fix
   for your own layout empirically).
-- **Files and big images from Linux to Windows** haven't been tried with a
-  real PC since the fix. They used to be announced and never fetched,
-  because Windows doesn't fetch them: it asks to be sent them
-  (`ClipboardAsk`), which the Linux build now answers as the Mac does.
-  Tested in a container against a stand-in for Windows (2026-12-23).
-
 ## How it's put together
 
 `daemon/` is a Cargo workspace with three crates:
@@ -479,8 +473,8 @@ the others in `other_windows_pcs`, each with its own PowerToys key. The Mac
 connects to whichever it can reach, trying `windows_ip` first, and a dropped
 connection retries the same PC before moving on. Add the Mac to each PC's
 MWB layout under the same `machine_name` and id (steps below). The Linux
-build does the same (tested in a container 2026-12-23, not yet with real
-PCs).
+build does the same (tested in a container 2026-12-23, not yet with more
+than one real PC).
 
 ```json
 "other_windows_pcs": [
@@ -617,8 +611,11 @@ menu on the PC can cancel a transfer. It needs a companion installed on
 a Linux machine can use the same companion at the same time. Dragging
 files to or from Linux isn't supported.
 
-Everything here except the first sentence is tested in a container against
-a stand-in for the Windows side only (2026-12-23), not yet with a real PC.
+Live-tested with a real PC: copying a file on Windows and pasting it here
+(before the companion could do it), and the connection to the companion
+(2026-12-23). Copies from here to Windows, big images included, and copies
+through the companion either way have only been tested in a container
+against a stand-in for the Windows side (2026-12-23).
 
 ## Relative mouse mode (games)
 
@@ -633,7 +630,10 @@ config.json to fix it instead.
 If an edge leads to another machine instead of Windows (e.g. a desk laid out laptop | Mac | PC),
 map it in `neighbors` by that machine's MWB id (its number in Windows' `MachinePool`, e.g.
 `alan-mac:3`): `"neighbors": { "right": 3 }`. Pushing off that edge asks Windows to switch straight
-to that machine. A neighbour edge wins over a learned `windows_side`. While an app hides the cursor, the macOS bridge
+to that machine. Set it on both sides of that edge: in this example the laptop needs `"right"` with
+the Mac's id, and the Mac `"left"` with the laptop's (live-tested with that layout 2026-12-23). While
+the other machine isn't connected, Windows ignores the request and the cursor stays where it is, so
+the setting can stay when you move to a PC that doesn't know it. A neighbour edge wins over a learned `windows_side`. While an app hides the cursor, the macOS bridge
 only switches back once the cursor has really reached that edge. A game's mouse-look keeps it locked or warped to
 the middle, so games don't switch, while a cursor hidden for typing (e.g. Ghostty's mouse-hide-while-typing) can
 still leave. To get out of a game, free the cursor (usually Esc) or use MWB's switch hotkey.
