@@ -222,17 +222,13 @@ fn parse_config_object(text: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// Writes to a temporary file and renames it over config.json, so a failed
-/// write never leaves half a file.
 fn write_config_object(config: &Map<String, Value>) -> std::io::Result<()> {
     let path = config::config_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let body = serde_json::to_string_pretty(&Value::Object(config.clone())).map_err(std::io::Error::other)?;
-    let temp = path.with_extension("json.saving");
-    std::fs::write(&temp, body + "\n")?;
-    std::fs::rename(&temp, &path)
+    config::write_whole(&path, &(body + "\n"))
 }
 
 #[cfg(test)]

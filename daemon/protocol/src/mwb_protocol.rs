@@ -1,4 +1,4 @@
-// Shared MWB (PowerToys v0.102) protocol primitives (crypto, framing, packet
+// Shared MWB (PowerToys v0.102 and later) protocol primitives (crypto, framing, packet
 // building/parsing) — see PROTOCOL.md for the full spec and why each piece
 // is the way it is. Extracted from the original mwb_probe.rs test client so
 // the real daemon doesn't duplicate this.

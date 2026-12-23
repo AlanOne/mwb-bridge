@@ -27,26 +27,33 @@ content from Windows was decoded and written on the input thread.
 ## Batch 2: other bugs and speed-ups
 
 The ticked ones were done with batch 1, in the same code.
+Low findings fixed along the way: empty files over the PowerToys path are
+reported as skipped, config.json and status.json are written in one step,
+`open` children don't stay around, long file lists aren't logged whole. Its review also
+found, fixed too: the companion link staying on Wi-Fi after the bridge moved
+to the cable, a drag's offer overtaking the message that control left the
+Mac, clipboard content read while Windows' was being written going back to
+Windows, and `wl-paste` waiting forever for a frozen app on Linux.
 
-- [ ] Windows' reverse connection writes the Mac's connection status.
+- [x] Windows' reverse connection writes the Mac's connection status.
 - [x] A cancelled or failed Mac to Windows transfer leaves its files in the
       PC's temp folder, and one locked folder stops all pruning.
 - [x] An offer over the 4 MiB frame limit (about 41,000 long names) drops
       the companion link.
 - [x] A failed control send on the companion leaves a broken stream in use.
-- [ ] Linux: `percent_decode` panics on a raw `%` before a multi-byte
+- [x] Linux: `percent_decode` panics on a raw `%` before a multi-byte
       character.
-- [ ] Win+click and Win+scroll on the Mac also open Spotlight.
+- [x] Win+click and Win+scroll on the Mac also open Spotlight.
 - [x] `setup.ps1` can take an old "Listening" log line for a new one.
-- [ ] Quit and Restart App can exit with keys or buttons still held.
-- [ ] Old transfer folders are deleted on the input thread.
-- [ ] Reconnecting tries addresses one by one, 3s each.
-- [ ] The companion link only retries every 5s.
-- [ ] The Mac's logs are never trimmed.
-- [ ] A drag from the Mac let go on Windows before the companion has
+- [x] Quit and Restart App can exit with keys or buttons still held.
+- [x] Old transfer folders are deleted on the input thread.
+- [x] Reconnecting tries addresses one by one, 3s each.
+- [x] The companion link only retries every 5s.
+- [x] The Mac's logs are never trimmed.
+- [x] A drag from the Mac let go on Windows before the companion has
       started it sticks to the cursor until the next click (found by the
       batch 1 review).
-- [ ] Stale docs: "Windows never opens a connection back", old header
+- [x] Stale docs: "Windows never opens a connection back", old header
       comments.
 
 ## Batch 3: Mac features

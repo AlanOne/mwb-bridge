@@ -18,6 +18,8 @@ pub struct Synced<T> {
     /// When the watcher last saw it here; `None` until it first does, which
     /// may take a while after it was applied.
     seen: Option<Instant>,
+    /// How many times something from Windows was put on the clipboard.
+    applied: u64,
 }
 
 /// The same content again within this long is the same copy, not a new one:
@@ -28,21 +30,25 @@ const SAME_COPY: Duration = Duration::from_secs(5);
 impl<T: PartialEq> Synced<T> {
     /// `at_start`: what's on the clipboard already, which isn't sent.
     pub fn new(at_start: Option<T>) -> Self {
-        Self { seen: at_start.is_some().then(Instant::now), content: at_start }
+        Self { seen: at_start.is_some().then(Instant::now), content: at_start, applied: 0 }
     }
 
-    /// `content` from Windows is about to be put on the clipboard. Called
-    /// before it is, so the watcher can't see it first and send it back.
-    pub fn applying(&mut self, content: T) {
-        *self = Self { content: Some(content), seen: None };
+    /// Puts `content` from Windows on the clipboard with `write`, so that
+    /// the watcher won't send it back. If that fails, finding it there
+    /// later is a real copy of it. Called with the lock held that the
+    /// watcher needs for `is_new`.
+    pub fn apply<E>(&mut self, content: T, write: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        let result = write();
+        *self = Self { content: result.is_ok().then_some(content), seen: None, applied: self.applied + 1 };
+        result
     }
 
-    /// Putting it on the clipboard failed, so finding it there later is a
-    /// real copy of it.
-    pub fn not_applied(&mut self) {
-        if self.seen.is_none() {
-            self.content = None;
-        }
+    /// Changes with every `apply`. What the watcher read from the clipboard
+    /// before one is out of date after it, and mustn't go to `is_new`: it
+    /// would look like a new copy, though it may have come from Windows
+    /// itself.
+    pub fn applied(&self) -> u64 {
+        self.applied
     }
 
     /// Whether `current`, just found on the clipboard, is a new copy to
@@ -54,7 +60,7 @@ impl<T: PartialEq> Synced<T> {
     fn is_new_at(&mut self, current: T, now: Instant) -> bool {
         let same = self.content.as_ref() == Some(&current)
             && self.seen.is_none_or(|at| now.saturating_duration_since(at) < SAME_COPY);
-        *self = Self { content: Some(current), seen: Some(now) };
+        (self.content, self.seen) = (Some(current), Some(now));
         !same
     }
 }
@@ -77,7 +83,7 @@ mod tests {
     #[test]
     fn what_windows_sent_is_not_sent_back() {
         let mut synced = Synced::new(None);
-        synced.applying("X");
+        synced.apply("X", || Ok::<_, ()>(())).unwrap();
         let t = Instant::now();
         assert!(!synced.is_new_at("X", t));
         // A clipboard manager writing it back a moment later.
@@ -87,17 +93,27 @@ mod tests {
     #[test]
     fn copying_again_what_windows_sent_is_sent() {
         let mut synced = Synced::new(None);
-        synced.applying("X");
+        synced.apply("X", || Ok::<_, ()>(())).unwrap();
         assert!(!synced.is_new("X"));
         assert!(synced.is_new("Y"));
         assert!(synced.is_new("X"));
     }
 
     #[test]
+    fn a_read_from_before_windows_content_arrived_can_be_told() {
+        let mut synced = Synced::new(None);
+        let before = synced.applied();
+        synced.apply("X", || Ok::<_, ()>(())).unwrap();
+        assert_ne!(synced.applied(), before);
+        let before = synced.applied();
+        synced.is_new("Y");
+        assert_eq!(synced.applied(), before);
+    }
+
+    #[test]
     fn what_could_not_be_put_on_the_clipboard_is_sent_when_copied() {
         let mut synced = Synced::new(None);
-        synced.applying("X");
-        synced.not_applied();
+        synced.apply("X", || Err(())).unwrap_err();
         assert!(synced.is_new("X"));
     }
 

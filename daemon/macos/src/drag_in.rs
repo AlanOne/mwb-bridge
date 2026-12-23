@@ -294,7 +294,6 @@ impl IncomingDrag {
     /// A file dragged on Windows reached this Mac: start fetching it.
     pub fn start(&mut self, cfg: &Config, peer_addr: Option<SocketAddr>) {
         let root = crate::clipboard::dragged_files_dir();
-        prune_old_drags(&root, KEEP_DRAGS);
         let dir = new_drag_dir(&root);
         let fetch = Fetch::new(crate::clipboard::dropped_files_dir(), true);
         self.current = Some(Incoming { fetch: fetch.clone(), expected: 1, dragging: false, gave_up: false, starting: None, offer_id: None });
@@ -306,6 +305,7 @@ impl IncomingDrag {
                 println!("[drop] Fetched {} ({size} bytes) from Windows.", path.display());
             }
             fetch.finished(result.map(|p| vec![p]));
+            prune_old_drags(&root, KEEP_DRAGS);
         });
     }
 
@@ -313,7 +313,6 @@ impl IncomingDrag {
     /// which knows every file of a drag: fetch them all from it.
     pub fn start_companion(&mut self, link: &Arc<crate::companion::Link>, offer: mwb_protocol::companion::Offer) {
         let root = crate::clipboard::dragged_files_dir();
-        prune_old_drags(&root, KEEP_DRAGS);
         let dir = new_drag_dir(&root);
         let fetch = Fetch::new(crate::clipboard::dropped_files_dir(), true);
         let expected = mwb_protocol::companion::top_level_count(&offer);
@@ -329,6 +328,8 @@ impl IncomingDrag {
                 println!("[drop] Fetched {} file(s) from the companion.", paths.len());
             }
             fetch.finished(result);
+            // Last: a release may be waiting for the files.
+            prune_old_drags(&root, KEEP_DRAGS);
         });
     }
 

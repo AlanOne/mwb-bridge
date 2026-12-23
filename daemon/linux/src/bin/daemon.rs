@@ -17,8 +17,8 @@ use mwb_omarchy_bridge::wayland_input::WaylandInput;
 use mwb_protocol::channel::{Channel, Purpose, Role};
 use mwb_protocol::clipboard_sync::{too_old_to_send, Synced};
 use mwb_protocol::config::{self, Config};
+use mwb_protocol::file_uri::{parse_uri_list, percent_encode_path};
 use mwb_protocol::mwb_protocol::*;
-use mwb_protocol::vk_keycode::vk_to_evdev;
 use rand::RngExt;
 
 // Same message-server port MWB uses on every machine (BASE_PORT + 1). We
@@ -139,19 +139,14 @@ impl ClipboardShared {
     }
 
     /// Puts `content` from Windows on the clipboard: `bytes`, with `wl-copy
-    /// args`. Tells the watcher first (`Synced`), so it doesn't bounce it
-    /// right back to Windows as if it had been copied here. Whether it
-    /// worked.
+    /// args`, in a way the watcher won't take for a copy made here. Whether
+    /// it worked.
     fn put_on_clipboard(&self, content: Content, args: &[&str], bytes: Vec<u8>) -> bool {
-        self.synced.lock().unwrap().applying(content);
-        match wl_copy(args, bytes) {
-            Ok(()) => true,
-            Err(e) => {
-                self.synced.lock().unwrap().not_applied();
-                eprintln!("(clipboard: wl-copy failed: {e})");
-                false
-            }
+        let result = self.synced.lock().unwrap().apply(content, || wl_copy(args, bytes));
+        if let Err(e) = &result {
+            eprintln!("(clipboard: wl-copy failed: {e})");
         }
+        result.is_ok()
     }
 }
 
@@ -239,21 +234,38 @@ fn apply_incoming_clipboard_text(compressed: &[u8], shared: &ClipboardShared) {
     }
 }
 
+/// What `wl-paste args` prints, if it succeeds. The app that has the
+/// clipboard writes it, so one that hangs is given up on after 5s.
+fn wl_paste(args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new("wl-paste").args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    let out = rx.recv_timeout(Duration::from_secs(5));
+    if out.is_err() {
+        eprintln!("(clipboard: gave up reading it, the app that copied doesn't answer)");
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    out.ok()?.ok().filter(|_| status.success())
+}
+
 /// Reads the Linux clipboard's current plain-text content, if any. `wl-paste`
 /// exits non-zero (empty stdout) when the clipboard is empty or holds a
 /// non-text format (confirmed empirically) — both cases just mean "nothing
 /// to sync right now", not an error.
 fn read_local_clipboard_text() -> Option<String> {
-    let output = Command::new("wl-paste").args(["--no-newline", "--type", "text/plain"]).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    wl_paste(&["--no-newline", "--type", "text/plain"]).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Reads the Linux clipboard's current `text/uri-list` content (what file
 /// managers put there on copy), if any — same non-zero-exit-means-nothing
 /// convention as `read_local_clipboard_text`.
 fn read_local_clipboard_uri_list() -> Option<String> {
-    let output = Command::new("wl-paste").args(["--no-newline", "--type", "text/uri-list"]).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    wl_paste(&["--no-newline", "--type", "text/uri-list"]).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Reads the Linux clipboard's current `image/png` content as raw bytes, if
@@ -261,58 +273,15 @@ fn read_local_clipboard_uri_list() -> Option<String> {
 /// `read_local_clipboard_text`, but binary-safe (no `--no-newline`, which
 /// is a text-only concern; PNG bytes are used byte-for-byte as-is).
 fn read_local_clipboard_image() -> Option<Vec<u8>> {
-    let output = Command::new("wl-paste").args(["--type", "image/png"]).output().ok()?;
-    output.status.success().then_some(output.stdout)
+    wl_paste(&["--type", "image/png"])
 }
 
-/// Decodes `%XX` percent-escapes in a `file://` URI's path portion back
-/// into raw bytes (interpreted as UTF-8) — just enough of RFC 3986 for
-/// local file paths, not a general-purpose URI decoder.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// The inverse of `percent_decode`, for building a `file://` URI to hand to
-/// `wl-copy` — percent-encodes everything outside RFC 3986's unreserved set
-/// (letters/digits/`-_.~/`), which covers spaces and non-ASCII filenames.
-fn percent_encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// Parses a `text/uri-list` blob (one URI per line, `#`-prefixed lines are
-/// comments — RFC 2483) and returns the first `file://` entry's local path,
-/// percent-decoded. Real MWB's own file transfer only ever handles one file
-/// per send anyway (see PROTOCOL.md), so a multi-file selection here just
-/// takes the first and silently drops the rest, matching that limitation
-/// rather than trying to exceed it.
+/// The first file in a `text/uri-list` blob. Real MWB's own file transfer
+/// only ever handles one file per send anyway (see PROTOCOL.md), so a
+/// multi-file selection here just takes the first and silently drops the
+/// rest, matching that limitation rather than trying to exceed it.
 fn parse_first_file_uri(uri_list: &str) -> Option<PathBuf> {
-    uri_list
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .and_then(|line| line.strip_prefix("file://"))
-        .map(|path| PathBuf::from(percent_decode(path)))
+    parse_uri_list(uri_list).into_iter().next()
 }
 
 /// Where received files get written before being placed on the clipboard —
@@ -514,6 +483,7 @@ impl ClipboardChanges {
 /// into `clip_tx` for whichever connection is currently live to pick up and
 /// send. What's on the clipboard already at startup isn't sent.
 fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared) {
+    // What was last found there.
     let mut last_read = read_local_clipboard();
     if let Some(content) = last_read.clone() {
         *shared.synced.lock().unwrap() = Synced::new(Some(content));
@@ -521,15 +491,24 @@ fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared) {
     let mut changes = ClipboardChanges::start();
     loop {
         let changed = changes.wait();
+        let applied = shared.synced.lock().unwrap().applied();
         let Some(content) = read_local_clipboard() else { continue };
         // Polling finds the same thing over and over, also while something
         // from Windows is about to replace it.
         if !changed && last_read.as_ref() == Some(&content) {
             continue;
         }
-        last_read = Some(content.clone());
-        if !shared.synced.lock().unwrap().is_new(content.clone()) {
-            continue;
+        {
+            let mut synced = shared.synced.lock().unwrap();
+            // Something from Windows replaced it while it was being read,
+            // which is a change of its own to look at.
+            if synced.applied() != applied {
+                continue;
+            }
+            last_read = Some(content.clone());
+            if !synced.is_new(content.clone()) {
+                continue;
+            }
         }
         shared.new_content();
         let event = match content {

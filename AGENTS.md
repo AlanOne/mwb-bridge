@@ -94,9 +94,11 @@ Network facts that matter:
   but both send first, so `Channel::open` waits for the PC's first bytes and
   picks. When a PowerToys update breaks the bridge, diff
   `src/modules/MouseWithoutBorders/App` between the two release tags first.
-- Windows never opens a connection back to the bridge. To pull clipboard
-  data or a file from us it sends a `ClipboardAsk` (type 78), and we connect
-  to its port 15100 and push. See PROTOCOL.md's ClipboardAsk section.
+- Windows opens a message connection of its own back to the bridge (port
+  15101), but all input, clipboard and drag traffic runs over the one the
+  bridge made. To pull clipboard data or a file from us it sends a
+  `ClipboardAsk` (type 78), and we connect to its port 15100 and push. See
+  PROTOCOL.md's ClipboardAsk section.
 - Windows must list the bridge in `MachineMatrixString` and `MachinePool` in
   `%LOCALAPPDATA%\Microsoft\PowerToys\MouseWithoutBorders\settings.json`
   (hand-edited with PowerToys closed; its settings UI doesn't save this
@@ -151,7 +153,8 @@ Files and commands:
   (same fields as Linux, plus `other_windows_pcs`; `xkb_*` are ignored).
   Status: `status.json` in the same folder.
 - Logs: `~/Library/Logs/mwb-mac-bridge/mwb-mac-bridge.log` and
-  `mwb-mac-bridge.err.log`.
+  `mwb-mac-bridge.err.log`. Past 5 MB each becomes `.log.old` and starts
+  over.
 - Stop: the menu's Quit (a clean exit, which the LaunchAgent doesn't
   restart; a crash or "Restart App", which exits with code 1, is), or
   `launchctl bootout gui/$(id -u)/com.alanone.mwb-mac-bridge`. Start again

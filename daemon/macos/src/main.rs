@@ -1,12 +1,10 @@
-// macOS port of the mwb-omarchy-bridge daemon. Everything protocol-level
-// (crypto, framing, handshake, VK->evdev translation, mouse/keyboard
-// decoding) is unchanged, shared code from `mwb_protocol` — this file is
-// mostly platform wiring: the TCP connect/reconnect loop and a status-item
-// menu bar app. Mouse/keyboard forwarding, clipboard sync (text, and images
-// both small- and big-path), and lock-both-machines are ported; plain file
-// transfer and suspend/resume handling are deliberately not yet — see the
-// mwb-omarchy-bridge project memory's "macOS port" section for the full
-// remaining list, being added incrementally the same way the Linux build was.
+// The Mac bridge: connects to Windows' Mouse Without Borders, injects the
+// mouse and keyboard input it sends, and syncs the clipboard, files and
+// drags. This file is the wiring: the session loop, the connect/reconnect
+// loop and the reverse listener. What's protocol-level (crypto, framing,
+// handshake, key translation, input decoding) is in `mwb_protocol`, shared
+// with the Linux build; the rest of the Mac's own code is in the modules
+// below.
 
 mod cg_input;
 mod clipboard;
@@ -15,6 +13,7 @@ mod drag_in;
 mod drag_out;
 mod drag_source;
 mod keycode_macos;
+mod logs;
 mod power;
 mod route;
 mod settings;
@@ -71,6 +70,10 @@ static CURRENT_STREAM: Mutex<Option<TcpStream>> = Mutex::new(None);
 /// cancels the drag here.
 static LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A client session is running: from connecting until everything it held
+/// down has been released.
+static CLIENT_RUNNING: AtomicBool = AtomicBool::new(false);
+
 /// Set by the menu bar's "Disconnect": the bridge hands control back to
 /// Windows, drops its connections, refuses Windows' and doesn't reconnect
 /// until "Connect", so the cursor can't wander over to this Mac. Kept in a
@@ -103,14 +106,36 @@ pub fn set_disconnected(on: bool) {
 /// Disconnect does, but without remembering it), then exit. A clean exit,
 /// so launchd leaves the app stopped.
 pub fn quit() -> ! {
-    DISCONNECTED.store(true, Ordering::SeqCst);
-    end_connections();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while CURRENT_STREAM.lock().unwrap().is_some() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    leave();
     println!("[client] {} Quitting, as asked from the menu bar.", timestamp());
     std::process::exit(0);
+}
+
+/// Before exiting: hands control back, closes the connection and waits (up
+/// to a second and a half) until every key and button Windows holds down
+/// here has been let go of, which would otherwise stay down after the exit.
+/// A session stuck in a write (the network is gone) is cut off halfway.
+pub fn leave() {
+    DISCONNECTED.store(true, Ordering::SeqCst);
+    end_connections();
+    let started = Instant::now();
+    while CLIENT_RUNNING.load(Ordering::SeqCst) && started.elapsed() < Duration::from_millis(1500) {
+        if started.elapsed() > Duration::from_millis(700)
+            && let Some(stream) = CURRENT_STREAM.lock().unwrap().take()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Opens something with macOS' `open`, without waiting for it here.
+pub fn open(args: &[&str]) {
+    match std::process::Command::new("open").args(args).spawn() {
+        // Waited for on a thread, or it would stay around as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => eprintln!("(couldn't run `open`: {e})"),
+    }
 }
 
 /// Ends the sessions once DISCONNECTED is set. Each session notices the flag
@@ -202,20 +227,16 @@ fn set_socket_timeouts(stream: &TcpStream) {
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 }
 
-/// Handshake + Mouse/Keyboard/ClipboardText receive loop over an
-/// already-connected stream. `cg` is `Some` on the outbound client
-/// connection (real forwarding runs there) and `None` on the inbound
-/// reverse-listener side, which only needs to complete the protocol so
-/// Windows sees a healthy pair — mirrors the Linux build's `role`/
-/// `wl: Option<&mut WaylandInput>` split. `clipboard` is only `Some` on the
-/// client role too, same reasoning as the Linux build: outbound clipboard
-/// sync happens over the one connection real forwarding already runs over.
-/// Deliberately narrower than the Linux build otherwise: no image
-/// clipboard/lock/file handling yet. Returns (via `?`) on any I/O error so
-/// the caller reconnects/re-accepts. `handshook` is set once the peer
-/// proves it has the key (on v0.102 by answering our handshake challenge,
-/// on v0.103+ by setting up the connection), i.e. it's a PC we can work
-/// with (reachable, same key, knows this machine).
+/// Handshake and receive loop over an already-connected stream. `cg` and
+/// `clipboard` are `Some` on the connection this Mac made: input, clipboard,
+/// files and drags all run there. They're `None` on one Windows made to us
+/// (see `LISTEN_PORT`), which only completes the protocol so Windows sees a
+/// healthy pair, and says nothing about this Mac's own connection (status,
+/// announcing the machine). Returns (via `?`) on any I/O error so the caller
+/// reconnects. `handshook` is set once the peer proves it has the key (on
+/// v0.102 by answering our handshake challenge, on v0.103+ by setting up the
+/// connection), i.e. it's a PC we can work with (reachable, same key, knows
+/// this machine).
 fn run_session(
     stream: &mut TcpStream,
     mut cg: Option<&mut CgInput>,
@@ -223,13 +244,21 @@ fn run_session(
     clipboard: Option<(&Receiver<LocalCopy>, &ClipboardShared)>,
     handshook: &mut bool,
 ) -> std::io::Result<()> {
+    let is_client = cg.is_some();
+    let who = if is_client { "client" } else { "server" };
     // A peer that vanished (sleep, cable, Windows crash) is noticed within
     // about half a minute, on the reverse leg as well as ours.
     if let Err(e) = mwb_protocol::net::keep_session_alive(stream) {
-        eprintln!("[client] Couldn't turn on TCP keepalive: {e}");
+        eprintln!("[{who}] Couldn't turn on TCP keepalive: {e}");
     }
     let magic_number = get_24bit_hash(&cfg.security_key);
-    let role = if cg.is_some() { Role::Client } else { Role::Server };
+    let role = if is_client { Role::Client } else { Role::Server };
+    // The status is about this Mac's own connection.
+    let write_status = |connected: bool, peer: &str, detail: &str| {
+        if is_client {
+            config::write_status(connected, peer, detail);
+        }
+    };
     let mut channel = Channel::open(stream, &cfg.security_key, role, Purpose::Messages)?;
 
     let our_machine1_4: [u32; 4] = {
@@ -243,7 +272,7 @@ fn run_session(
         channel.send_package(stream, magic_number, &mut handshake)?;
     }
     let our_flipped: [u32; 4] = our_machine1_4.map(|v| !v);
-    println!("[client] Handshake sent ({} protocol), entering receive loop.", channel.version_name());
+    println!("[{who}] Handshake sent ({} protocol), entering receive loop.", channel.version_name());
 
     let mut kb_state = KeyboardState::new();
     let mut mouse_state = MouseState::new(cfg.windows_side.as_deref().and_then(ScreenEdge::parse), cfg.neighbor_edges());
@@ -442,11 +471,11 @@ fn run_session(
             // but a wrong key leaves no structure at all).
             if invalid_count <= 3 {
                 let hex: String = full.iter().map(|b| format!("{b:02x}")).collect();
-                println!("{} [client] Undecryptable package #{invalid_count} (raw type {package_type}): {hex}", timestamp());
+                println!("{} [{who}] Undecryptable package #{invalid_count} (raw type {package_type}): {hex}", timestamp());
             }
             if invalid_count == 5 {
-                println!("{} [client] Peer's packets don't decrypt with our security key — has it changed in PowerToys?", timestamp());
-                config::write_status(false, "", "Peer's packets don't decrypt — check the security key");
+                println!("{} [{who}] Peer's packets don't decrypt with our security key — has it changed in PowerToys?", timestamp());
+                write_status(false, "", "Peer's packets don't decrypt — check the security key");
             }
             continue;
         }
@@ -454,7 +483,7 @@ fn run_session(
         // challenge (or, on v0.103+, said who it is): a replayed or redirected stream must not inject input.
         if !*handshook && !matches!(package_type, PACKAGE_TYPE_HANDSHAKE | PACKAGE_TYPE_HANDSHAKE_ACK) {
             if !ignored_before_handshake {
-                println!("{} [client] Ignoring packages until the peer answers the handshake challenge.", timestamp());
+                println!("{} [{who}] Ignoring packages until the peer answers the handshake challenge.", timestamp());
                 ignored_before_handshake = true;
             }
             continue;
@@ -469,15 +498,15 @@ fn run_session(
             // proven the key, and an ack would end the connection.
             PACKAGE_TYPE_HANDSHAKE if channel.peer_is_proven() => {
                 let peer = String::from_utf8_lossy(&full[32..64]).trim_end().to_string();
-                println!("[client] Connected to {peer}, it identified itself.");
-                if !*handshook && cfg.self_register {
+                println!("[{who}] Connected to {peer}, it identified itself.");
+                if is_client && !*handshook && cfg.self_register {
                     announce_self(stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
                 }
                 *handshook = true;
-                config::write_status(true, &peer, "Connected");
+                write_status(true, &peer, "Connected");
             }
             PACKAGE_TYPE_HANDSHAKE => {
-                println!("[client] Replying to peer's Handshake with HandshakeAck.");
+                println!("[{who}] Replying to peer's Handshake with HandshakeAck.");
                 let mut ack = build_handshake_ack(&full, cfg.machine_id, &cfg.machine_name);
                 channel.send_package(stream, magic_number, &mut ack)?;
             }
@@ -488,14 +517,14 @@ fn run_session(
                 let m4 = unpack_u32_le(&full, 28);
                 let matched =
                     m1 == our_flipped[0] && m2 == our_flipped[1] && m3 == our_flipped[2] && m4 == our_flipped[3];
-                println!("[client] HandshakeAck received, challenge match: {matched}");
-                if matched && !*handshook && cfg.self_register {
+                println!("[{who}] HandshakeAck received, challenge match: {matched}");
+                if is_client && matched && !*handshook && cfg.self_register {
                     announce_self(stream, &mut channel, magic_number, cfg, &mut next_clip_id)?;
                 }
                 *handshook |= matched;
                 let peer = String::from_utf8_lossy(&full[32..64]).trim_end().to_string();
                 let detail = if matched { "Connected" } else { "Handshake failed — check the security key" };
-                config::write_status(matched, &peer, detail);
+                write_status(matched, &peer, detail);
             }
             PACKAGE_TYPE_MOUSE => {
                 let x = unpack_u32_le(&full, 16);
@@ -622,7 +651,7 @@ fn run_session(
             PACKAGE_TYPE_HI => {
                 hi_count += 1;
                 if hi_count % 500 == 1 {
-                    println!("[client] (Hi liveness pings received so far: {hi_count})");
+                    println!("[{who}] (Hi liveness pings received so far: {hi_count})");
                 }
             }
             PACKAGE_TYPE_CLIPBOARD_DRAG_DROP
@@ -649,17 +678,19 @@ fn run_session(
                         incoming.settle(cg);
                     }
                     if des_id == cfg.machine_id
-                        && let (Some(link), Some(cg)) = (companion, cg.as_deref_mut())
+                        && let (Some(link), Some(cg)) = (companion::link(), cg.as_deref_mut())
                     {
                         // Both read before a drop here is cancelled below: a
                         // drag from Windows still over this Mac is going back.
                         let drag_over = drag.is_dropping();
                         let button_held = cg.left_button_held();
-                        if button_held && !drag_over {
+                        let let_go = LET_GO.load(std::sync::atomic::Ordering::Relaxed);
+                        // Before the offer: the companion starts no drag
+                        // while it thinks this Mac still has control.
+                        link.tell_inactive(&mwb_protocol::companion::Inactive { drag_over, button_held, let_go });
+                        if button_held && !drag_over && companion.is_some() {
                             offer_to_companion(link, cg, &drag_out);
                         }
-                        let let_go = LET_GO.load(std::sync::atomic::Ordering::Relaxed);
-                        link.send(mwb_protocol::companion::INACTIVE, &mwb_protocol::companion::Inactive { drag_over, button_held, let_go });
                     }
                 } else if companion.is_some() {
                     println!("{} [drag] Ignoring PowerToys' drag package {package_type}: the companion handles drag-and-drop (turn off \"Transfer file\" in PowerToys).", timestamp());
@@ -740,10 +771,10 @@ fn run_session(
                     LET_GO.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
                 if to_us
-                    && clipboard.is_some()
-                    && let Some(link) = companion::link().filter(|l| l.is_connected())
+                    && is_client
+                    && let Some(link) = companion::link()
                 {
-                    link.send_empty(mwb_protocol::companion::ACTIVE);
+                    link.tell_active();
                 }
             }
             PACKAGE_TYPE_AWAKE => {
@@ -759,7 +790,7 @@ fn run_session(
             _ => {
                 if unhandled_seen.insert(package_type) {
                     let des_id = unpack_u32_le(&full, 12);
-                    println!("{} [client] (first package of unhandled type {package_type}, src {src_id}, des {des_id})", timestamp());
+                    println!("{} [{who}] (first package of unhandled type {package_type}, src {src_id}, des {des_id})", timestamp());
                 }
             }
         }
@@ -845,10 +876,10 @@ fn run_client(
     handshook: &mut bool,
     connected: &mut Option<Instant>,
 ) -> std::io::Result<()> {
-    println!("Connecting to {}...", cfg.windows_ip);
     config::write_status(false, "", "Connecting...");
     let mut stream = route::connect_preferring_wired(&cfg.windows_ip)?;
     *connected = Some(Instant::now());
+    CLIENT_RUNNING.store(true, Ordering::SeqCst);
     set_socket_timeouts(&stream);
     *CURRENT_STREAM.lock().unwrap() = stream.try_clone().ok();
     // Input is only sent one packet at a time; don't let Nagle batch the
@@ -858,6 +889,9 @@ fn run_client(
     cg.reset();
     let result = run_session(&mut stream, Some(&mut *cg), cfg, Some((clip_rx, clip_shared)), handshook);
     CURRENT_STREAM.lock().unwrap().take();
+    if let Some(link) = companion::link() {
+        link.forget_active();
+    }
     // Any drag from Windows over this Mac is cancelled below, so to the
     // companion it ended here (see LET_GO).
     LET_GO.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -868,6 +902,7 @@ fn run_client(
         cg.cancel_drag();
     }
     cg.reset();
+    CLIENT_RUNNING.store(false, Ordering::SeqCst);
     result
 }
 
@@ -1079,7 +1114,10 @@ fn network_thread(cfg: Config) {
         let worked = handshook && connected.is_some_and(|at: Instant| at.elapsed() >= RECONNECT_WORKED);
         delay = next_delay(delay, worked);
         if let Err(e) = result {
-            eprintln!("{} Connection ended: {e}. Reconnecting in {} ms...", timestamp(), delay.as_millis());
+            // One that never connected is logged by `route`, once.
+            if connected.is_some() {
+                eprintln!("{} Connection ended: {e}. Reconnecting in {} ms...", timestamp(), delay.as_millis());
+            }
             config::write_status(false, "", &format!("Disconnected: {e}. Reconnecting..."));
         }
         i = next_pc(i, pcs.len(), handshook);
@@ -1133,6 +1171,7 @@ fn ensure_config_template() {
 }
 
 fn main() {
+    logs::keep_trimmed();
     ensure_config_template();
     DISCONNECTED.store(disconnected_flag_path().exists(), Ordering::SeqCst);
 

@@ -469,7 +469,7 @@ loop immediately notice that same content moments later and try to bounce it
 right back, is a real risk with two independently-polled clipboards feeding
 one one connection. Guarded by recording what is about to be applied
 (`mwb_protocol::clipboard_sync::Synced`, shared between the receive and
-watcher sides) and skipping a send when the watcher finds exactly that. It
+watcher sides, and locked while it's being written) and skipping a send when the watcher finds exactly that. It
 only counts as the echo the first time and for 5 seconds after: copying the
 same thing again later is a new copy, since Windows may have moved on.
 
@@ -701,9 +701,10 @@ tracked cursor and a drag held across a switch.
 Found 2026-11-23 by reading the PowerToys source again (`main`, after
 v0.102): real MWB's pull, `Clipboard.ConnectAndGetData`, first checks
 `Common.IsConnectedByAClientSocketTo(remoteMachine)`, i.e. whether
-*Windows itself* opened a message connection to us. It never does with
-this bridge (the reverse listener has never logged an accepted
-connection), so instead of connecting to our port 15100 it sends us a
+*Windows itself* opened a message connection to us. When this was found it
+never had (the Linux build's reverse listener never logged an accepted
+connection; on the Mac it does since, but files and images still go by the
+ask), so instead of connecting to our port 15100 it sends us a
 **`ClipboardAsk` (Type=78)**, a 64-byte package with `Des` = us,
 `PostAction` (`uint`, offset 16: 0 Other, 1 Desktop, 2 Mspaint) and its
 own name at 32..64. The asked machine is expected to connect to the
@@ -917,8 +918,12 @@ reconnected) doesn't reset anything when it ends, since the new one is
 live.
 
 **Mac -> Windows.** On `HideMouse` with the left button held and a file
-drag on the drag pasteboard, the Mac cancels its drag (Escape), sends
-`OFFER_TO_WINDOWS` and the files. That often comes right as the companion
+drag on the drag pasteboard, the Mac sends `INACTIVE`, cancels its drag
+(Escape), sends `OFFER_TO_WINDOWS` and the files. Windows never saw the
+press, so if the user lets go before the offer is here, only raw input shows
+it (`ReleaseWatch`, on from an `INACTIVE` with `button_held`; not
+live-tested): the files are saved to the desktop then, since a press
+injected after that would stick to the cursor. That often comes right as the companion
 is ending Windows' leftover drag from an earlier Windows -> Mac drag; a
 press injected before that drag has ended goes to it, not the source
 window, and the new drag never starts (live-found 2026-11-24), so the
@@ -1064,8 +1069,13 @@ entry again afterward and restarting PowerToys *still* didn't bring the
 toast back, meaning whatever actually causes it appears to be transient —
 possibly tied to the very first time a given machine gets newly registered
 in Windows' own state, not something that recurs on ordinary reconnects.
-The listener is harmless to keep (in case the reverse connection ever does
-get attempted in some other scenario) but shouldn't be assumed necessary.
+The listener is harmless to keep but shouldn't be assumed necessary.
+
+On the Mac, Windows does connect back (its log has hundreds of accepted
+connections, and a first-time pairing needed the listener, see
+`LISTEN_PORT` in `daemon/macos/src/main.rs`). Nothing but the handshake and
+housekeeping has been seen on that connection: input, clipboard and drags
+all come over the one the bridge made.
 
 ### Keyboard layout translation is not as simple as "load the matching XKB layout"
 

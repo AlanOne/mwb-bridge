@@ -1,10 +1,8 @@
-// Minimal menu bar shell: a status item showing connection state (polled
-// from status.json, the same file the network thread already writes via
-// `config::write_status`) plus "Disconnect", "Edit Config...", "Restart
-// App", and "Quit".
-// No in-app settings form yet — editing config.json directly and
-// restarting is the whole config UX for milestone 1, deliberately, matching
-// how small this first cut is meant to be.
+// The menu bar item: the connection's state (polled from status.json, which
+// the network thread writes via `config::write_status`), the link it runs
+// over, a running transfer with its Cancel, and the app's few commands. The
+// main config fields have a window of their own (`settings.rs`), the rest is
+// edited in config.json.
 
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -115,7 +113,7 @@ fn status_line() -> String {
 
 fn open_config() {
     let path = config::config_path();
-    let _ = Command::new("open").arg("-t").arg(path).spawn();
+    crate::open(&["-t", &path.to_string_lossy()]);
 }
 
 /// Saves the Windows-style keys toggle into config.json, keeping every other
@@ -133,7 +131,9 @@ fn save_windows_keys(enabled: bool) {
         obj.insert("windows_keys".to_string(), serde_json::Value::Bool(enabled));
     }
     if let Ok(body) = serde_json::to_string_pretty(&value) {
-        let _ = std::fs::write(&path, body + "\n");
+        if let Err(e) = config::write_whole(&path, &(body + "\n")) {
+            eprintln!("(tray: couldn't save the Windows-style keys toggle: {e})");
+        }
     }
 }
 
@@ -141,6 +141,7 @@ fn save_windows_keys(enabled: bool) {
 const LAUNCH_AGENT: &str = "com.alanone.mwb-mac-bridge";
 
 pub fn restart_app() {
+    crate::leave();
     // Under the LaunchAgent, launchd starts the app again after an exit that
     // isn't clean (KeepAlive's SuccessfulExit is false, so Quit's clean exit
     // stays quit). A copy started here would be killed with the job's

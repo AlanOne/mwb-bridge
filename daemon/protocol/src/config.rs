@@ -175,6 +175,25 @@ pub fn write_status(connected: bool, peer: &str, detail: &str) {
         updated_epoch: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
     };
     if let Ok(body) = serde_json::to_string(&status) {
-        let _ = std::fs::write(status_path(), body);
+        let _ = write_whole(&status_path(), &body);
     }
+}
+
+/// Writes `path` in one step, by way of a file next to it: a reader never
+/// finds it half-written, and a crash or a full disk leaves the old one.
+/// Keeps the file's permissions, and a link stays a link.
+pub fn write_whole(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut temp = path.clone().into_os_string();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let written = std::fs::write(&temp, body).and_then(|()| {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            std::fs::set_permissions(&temp, meta.permissions())?;
+        }
+        std::fs::rename(&temp, &path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }

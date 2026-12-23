@@ -54,6 +54,8 @@ pub fn unsendable_reason(path: &Path) -> Option<&'static str> {
         Err(_) => Some("it can't be read"),
         Ok(m) if m.is_dir() => Some("folders aren't supported, zip it first"),
         Ok(m) if !m.is_file() => Some("it isn't a regular file"),
+        // Windows takes a size of 0 for an error.
+        Ok(m) if m.len() == 0 => Some("it's empty"),
         Ok(m) if m.len() as usize > MAX_CLIPBOARD_FILE_SIZE => Some("it's over 100MB"),
         Ok(_) => None,
     }
@@ -113,6 +115,8 @@ mod tests {
         std::fs::write(&file, b"hi").unwrap();
 
         assert_eq!(unsendable_reason(&file), None);
+        std::fs::write(dir.join("empty"), b"").unwrap();
+        assert_eq!(unsendable_reason(&dir.join("empty")), Some("it's empty"));
         assert_eq!(unsendable_reason(&dir), Some("folders aren't supported, zip it first"));
         assert_eq!(unsendable_reason(&dir.join("missing")), Some("it can't be read"));
 

@@ -334,7 +334,7 @@ impl CgInput {
             }
             Action::OpenFinderWindow => {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-                let _ = std::process::Command::new("open").arg(home).spawn();
+                crate::open(&[&home]);
                 Some(None)
             }
         }
@@ -607,6 +607,8 @@ impl InputSink for CgInput {
         use mwb_protocol::input_handling::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
         // A click can move focus to another app.
         windows_keys::forget_focused_app();
+        // Win+click isn't a tap of the Windows key.
+        self.win_tapped = false;
         let (down_type, up_type, button_field) = match button_code {
             BTN_LEFT => (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, None),
             BTN_RIGHT => (CGEventType::RightMouseDown, CGEventType::RightMouseUp, None),
@@ -659,6 +661,7 @@ impl InputSink for CgInput {
     /// already flipped Windows' delta to for Wayland's convention —
     /// negated once more here to correct for CGEvent's opposite convention.
     fn scroll_vertical(&mut self, value: f64) {
+        self.win_tapped = false;
         let pixels = -(value * PIXELS_PER_SCROLL_UNIT).round() as i32;
         let Ok(event) = CGEvent::new_scroll_event(self.source.clone(), ScrollEventUnit::PIXEL, 1, pixels, 0, 0) else {
             eprintln!("(cg_input: failed to create scroll event)");
@@ -671,6 +674,7 @@ impl InputSink for CgInput {
     /// Same PIXEL-unit smoothing as `scroll_vertical`. Sign live-verified
     /// 2026-09-29 (needed no flip, unlike vertical).
     fn scroll_horizontal(&mut self, value: f64) {
+        self.win_tapped = false;
         let pixels = (value * PIXELS_PER_SCROLL_UNIT).round() as i32;
         let Ok(event) = CGEvent::new_scroll_event(self.source.clone(), ScrollEventUnit::PIXEL, 2, 0, pixels, 0) else {
             eprintln!("(cg_input: failed to create scroll event)");

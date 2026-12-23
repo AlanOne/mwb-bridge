@@ -82,7 +82,7 @@ fn outbound_items(outbound: &Outbound) -> Vec<Item> {
 enum Content {
     Text(String),
     /// Width, height and decoded RGBA pixels, *not* PNG container bytes: see
-    /// `apply_incoming_clipboard_image`'s doc comment for why the comparison
+    /// `decode_image`'s doc comment for why the comparison
     /// has to happen on pixels.
     Image(usize, usize, Vec<u8>),
     Files(Vec<PathBuf>),
@@ -128,15 +128,13 @@ impl ClipboardShared {
         }
     }
 
-    /// `content` from Windows is about to go on the clipboard, so the
-    /// watcher shouldn't take it for a copy made here.
-    fn applying(&self, content: Content) {
-        self.synced.lock().unwrap().applying(content);
-    }
-
-    /// ...but it couldn't be put there.
-    fn not_applied(&self) {
-        self.synced.lock().unwrap().not_applied();
+    /// Puts `ready` from Windows on the clipboard, in a way the watcher
+    /// won't take for a copy made here.
+    fn apply(&self, ready: Ready) {
+        match self.synced.lock().unwrap().apply(ready.content, ready.write) {
+            Ok(()) => println!("(clipboard: {} from Windows is on the clipboard)", ready.what),
+            Err(e) => eprintln!("(clipboard: couldn't put {} from Windows on the clipboard: {e})", ready.what),
+        }
     }
 
     /// Called from the client connection's receive loop for every package
@@ -160,7 +158,16 @@ pub struct Arrival {
 
 static LATEST_ARRIVAL: AtomicU64 = AtomicU64::new(0);
 
-type Put = Box<dyn FnOnce() + Send>;
+/// Content from Windows, decoded and ready to go on the clipboard.
+struct Ready {
+    /// As the watcher will find it there.
+    content: Content,
+    write: Box<dyn FnOnce() -> Result<(), arboard::Error>>,
+    /// For the log.
+    what: String,
+}
+
+type Decode = Box<dyn FnOnce() -> Option<Ready> + Send>;
 
 impl Arrival {
     /// Call as soon as Windows says there's something, not once it's here.
@@ -169,26 +176,31 @@ impl Arrival {
         Self { id: LATEST_ARRIVAL.fetch_add(1, Ordering::SeqCst) + 1, pasteboard }
     }
 
-    /// Has `put`, which puts the content on the clipboard, run on the
-    /// clipboard thread, unless something newer was copied by then. That
-    /// thread does all of these, in order: decoding a big image and writing
-    /// it takes long enough to stall the mouse on the input thread.
-    fn put(self, what: String, put: impl FnOnce() + Send + 'static) {
-        static CLIPBOARD_THREAD: std::sync::OnceLock<Sender<(Arrival, String, Put)>> = std::sync::OnceLock::new();
+    /// Has the clipboard thread put what `decode` gives on the clipboard,
+    /// unless something newer was copied by then. That thread does all of
+    /// these, in order: decoding a big image and writing it takes long
+    /// enough to stall the mouse on the input thread.
+    fn put(self, shared: &ClipboardShared, decode: impl FnOnce() -> Option<Ready> + Send + 'static) {
+        static CLIPBOARD_THREAD: std::sync::OnceLock<Sender<(Arrival, ClipboardShared, Decode)>> = std::sync::OnceLock::new();
         let thread = CLIPBOARD_THREAD.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<(Arrival, String, Put)>();
+            let (tx, rx) = std::sync::mpsc::channel::<(Arrival, ClipboardShared, Decode)>();
             std::thread::spawn(move || {
                 let mut writes = OwnWrites::default();
-                for (arrival, what, put) in rx {
-                    let applied = objc2::rc::autoreleasepool(|_| writes.put(arrival, pasteboard_change_count, put));
-                    if !applied {
-                        println!("(clipboard: {what} from Windows arrived after something newer was copied: not putting it on the clipboard)");
-                    }
+                for (arrival, shared, decode) in rx {
+                    objc2::rc::autoreleasepool(|_| {
+                        // Decoded first: anything copied here meanwhile is
+                        // newer, and the check right before writing sees it.
+                        let Some(ready) = decode() else { return };
+                        let what = ready.what.clone();
+                        if !writes.put(arrival, pasteboard_change_count, || shared.apply(ready)) {
+                            println!("(clipboard: {what} from Windows arrived after something newer was copied: not putting it on the clipboard)");
+                        }
+                    });
                 }
             });
             tx
         });
-        let _ = thread.send((self, what, Box::new(put)));
+        let _ = thread.send((self, shared.clone(), Box::new(decode)));
     }
 }
 
@@ -218,12 +230,11 @@ impl OwnWrites {
 /// Something small from Windows, all here already (`kind` is the package
 /// type it came as): puts it on the clipboard.
 pub fn apply_small(kind: u8, bytes: Vec<u8>, shared: &ClipboardShared) {
-    let shared = shared.clone();
     // Also newer than anything big still on its way.
-    Arrival::begin().put("a copy".to_string(), move || match kind {
-        PACKAGE_TYPE_CLIPBOARD_TEXT => apply_incoming_clipboard_text(&bytes, &shared),
-        PACKAGE_TYPE_CLIPBOARD_IMAGE => apply_incoming_clipboard_image(&bytes, &shared),
-        _ => {}
+    Arrival::begin().put(shared, move || match kind {
+        PACKAGE_TYPE_CLIPBOARD_TEXT => decode_text(&bytes),
+        PACKAGE_TYPE_CLIPBOARD_IMAGE => decode_image(&bytes),
+        _ => None,
     });
 }
 
@@ -238,17 +249,14 @@ fn cache_dir() -> PathBuf {
     PathBuf::from(home).join("Library/Caches/mwb-mac-bridge")
 }
 
-/// Applies incoming ClipboardText bytes (already-accumulated small-path
-/// chunks) to the local clipboard: raw-DEFLATE-inflate, UTF-16LE-decode,
-/// strip the `"TXT" + text + SEP` wrapper real MWB sends — see
-/// PROTOCOL.md's clipboard section. Records what was applied so the
-/// outbound watcher can recognize its own echo and not immediately bounce
-/// it right back to Windows.
-fn apply_incoming_clipboard_text(compressed: &[u8], shared: &ClipboardShared) {
+/// Decodes text as Windows sends it: raw-DEFLATE-inflate, UTF-16LE-decode,
+/// strip the `"TXT" + text + SEP` wrapper, see PROTOCOL.md's clipboard
+/// section.
+fn decode_text(compressed: &[u8]) -> Option<Ready> {
     let mut inflated = Vec::new();
     if let Err(e) = DeflateDecoder::new(compressed).read_to_end(&mut inflated) {
         eprintln!("(clipboard: failed to inflate incoming text, ignoring: {e})");
-        return;
+        return None;
     }
     let utf16: Vec<u16> = inflated.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
     let decoded = String::from_utf16_lossy(&utf16);
@@ -259,8 +267,7 @@ fn apply_incoming_clipboard_text(compressed: &[u8], shared: &ClipboardShared) {
         // all. Apply those as HTML plus a tag-stripped plain-text
         // alternative, so both rich and plain paste targets get something.
         if let Some(cf_html) = decoded.split(CLIPBOARD_SEP).find_map(|frag| frag.strip_prefix("HTM")) {
-            apply_incoming_clipboard_html(cf_html, shared);
-            return;
+            return Some(decode_html(cf_html));
         }
         let shape: Vec<String> = decoded
             .split(CLIPBOARD_SEP)
@@ -272,44 +279,36 @@ fn apply_incoming_clipboard_text(compressed: &[u8], shared: &ClipboardShared) {
         // Shape only (tag + length per fragment, first chars' code points),
         // never the clipboard content itself.
         eprintln!("(clipboard: no TXT or HTM fragment in incoming data, ignoring: inflated={}B fragments={})", inflated.len(), shape.join(" "));
-        return;
+        return None;
     };
 
-    shared.applying(Content::Text(text.to_string()));
-    match Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
-        Ok(()) => {
-            println!("(clipboard: applied {} chars from Windows)", text.chars().count());
-        }
-        Err(e) => {
-            shared.not_applied();
-            eprintln!("(clipboard: failed to set local clipboard: {e})");
-        }
-    }
+    let text = text.to_string();
+    Some(Ready {
+        content: Content::Text(text.clone()),
+        what: format!("{} chars of text", text.chars().count()),
+        write: Box::new(move || Clipboard::new()?.set_text(text)),
+    })
 }
 
-/// Applies a CF_HTML payload (`Version:...` header lines, then the HTML
+/// Decodes a CF_HTML payload (`Version:...` header lines, then the HTML
 /// document with the copied part between `<!--StartFragment-->` and
 /// `<!--EndFragment-->`). The header's StartFragment/EndFragment byte
 /// offsets aren't used — they count UTF-8 bytes of Windows' original
 /// buffer, which doesn't survive MWB's UTF-16 round trip reliably; the
 /// comment markers are part of the CF_HTML spec and always present.
-fn apply_incoming_clipboard_html(cf_html: &str, shared: &ClipboardShared) {
+fn decode_html(cf_html: &str) -> Ready {
     let fragment = match (cf_html.find("<!--StartFragment-->"), cf_html.find("<!--EndFragment-->")) {
         (Some(a), Some(b)) if a < b => &cf_html[a + "<!--StartFragment-->".len()..b],
         _ => cf_html.find('<').map_or(cf_html, |i| &cf_html[i..]),
     };
     let plain = html_to_plain_text(fragment);
-    // The watcher sees the plain-text alternative via get_text(), so that's
-    // what mustn't be bounced back to Windows as new.
-    shared.applying(Content::Text(plain.clone()));
-    match Clipboard::new().and_then(|mut cb| cb.set_html(fragment, Some(plain.as_str()))) {
-        Ok(()) => {
-            println!("(clipboard: applied {} chars of HTML from Windows, {} chars plain-text alternative)", fragment.chars().count(), plain.chars().count());
-        }
-        Err(e) => {
-            shared.not_applied();
-            eprintln!("(clipboard: failed to set local clipboard HTML: {e})");
-        }
+    let html = fragment.to_string();
+    Ready {
+        // The watcher sees the plain-text alternative via get_text(), so
+        // that's what mustn't be bounced back to Windows as new.
+        content: Content::Text(plain.clone()),
+        what: format!("{} chars of HTML ({} as plain text)", html.chars().count(), plain.chars().count()),
+        write: Box::new(move || Clipboard::new()?.set_html(html, Some(plain))),
     }
 }
 
@@ -354,7 +353,7 @@ fn html_to_plain_text(html: &str) -> String {
     lines.join("\n")
 }
 
-/// Applies received clipboard-image bytes directly to the local clipboard.
+/// Decodes a clipboard image from Windows.
 /// Real MWB's wire payload for `ClipboardImage` is a plain PNG file
 /// verbatim, no wrapper/compression (confirmed on the Linux build from
 /// source: `image.Save(stream, ImageFormat.Png)`) — decoded here via the
@@ -372,32 +371,27 @@ fn html_to_plain_text(html: &str) -> String {
 /// immediately bounced straight back to Windows as if it were a fresh local
 /// change. Comparing decoded pixels instead is encoder-independent and
 /// fixes this.
-fn apply_incoming_clipboard_image(png_bytes: &[u8], shared: &ClipboardShared) {
+fn decode_image(png_bytes: &[u8]) -> Option<Ready> {
     let rgba = match image::load_from_memory(png_bytes) {
         Ok(img) => img.to_rgba8(),
         Err(e) => {
             eprintln!("(clipboard: failed to decode incoming PNG, ignoring: {e})");
-            return;
+            return None;
         }
     };
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     let raw = rgba.into_raw();
-    let image_data = ImageData { width, height, bytes: raw.clone().into() };
-    shared.applying(Content::Image(width, height, raw));
-    match Clipboard::new().and_then(|mut cb| cb.set_image(image_data)) {
-        Ok(()) => {
-            println!("(clipboard: applied a {}-byte image from Windows)", png_bytes.len());
-        }
-        Err(e) => {
-            shared.not_applied();
-            eprintln!("(clipboard: failed to set local clipboard image: {e})");
-        }
-    }
+    let image = ImageData { width, height, bytes: raw.clone().into() };
+    Some(Ready {
+        content: Content::Image(width, height, raw),
+        what: format!("a {}-byte image", png_bytes.len()),
+        write: Box::new(move || Clipboard::new()?.set_image(image)),
+    })
 }
 
 /// Reads the local clipboard's current image, if any, as decoded RGBA
 /// pixels — the comparison unit for change/echo detection (see
-/// `apply_incoming_clipboard_image`'s doc comment for why PNG bytes don't
+/// `decode_image`'s doc comment for why PNG bytes don't
 /// work for this). Encoded to PNG only once actually decided to send, in
 /// `run_clipboard_watcher`.
 fn read_local_clipboard_image_rgba() -> Option<(usize, usize, Vec<u8>)> {
@@ -468,9 +462,19 @@ pub fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared
         if change == last_change {
             continue;
         }
+        let applied = shared.synced.lock().unwrap().applied();
         let Some(content) = read_local_clipboard() else { continue };
+        let new = {
+            let mut synced = shared.synced.lock().unwrap();
+            // Something from Windows replaced it while it was being read:
+            // look again.
+            if synced.applied() != applied {
+                continue;
+            }
+            synced.is_new(content.clone())
+        };
         last_change = change;
-        if let Some(event) = new_copy(content, &shared) {
+        if new && let Some(event) = event_for(content) {
             let _ = clip_tx.send(LocalCopy { at: SystemTime::now(), event });
         }
     }
@@ -498,12 +502,8 @@ fn read_local_clipboard() -> Option<Content> {
     text.map(Content::Text)
 }
 
-/// What to send Windows for `content`, just found on the clipboard, if it's
-/// a new copy rather than what came from there.
-fn new_copy(content: Content, shared: &ClipboardShared) -> Option<ClipboardEvent> {
-    if !shared.synced.lock().unwrap().is_new(content.clone()) {
-        return None;
-    }
+/// A new copy, as it goes to Windows.
+fn event_for(content: Content) -> Option<ClipboardEvent> {
     match content {
         Content::Files(files) => Some(ClipboardEvent::Files(files)),
         Content::Text(text) => Some(ClipboardEvent::Text(text)),
@@ -662,14 +662,7 @@ pub fn pull_from_windows(cfg: &Config, peer_addr: Option<SocketAddr>, shared: &C
         let mut body = Vec::with_capacity(size);
         pull.read_body_into(&mut body)?;
         println!("[pull] Received big clipboard {name} ({size} bytes) from Windows.");
-        let shared = shared.clone();
-        arrival.put(format!("a big {name}"), move || {
-            if name == BIG_PATH_IMAGE_NAME {
-                apply_incoming_clipboard_image(&body, &shared);
-            } else {
-                apply_incoming_clipboard_text(&body, &shared);
-            }
-        });
+        arrival.put(shared, move || if name == BIG_PATH_IMAGE_NAME { decode_image(&body) } else { decode_text(&body) });
         return Ok(());
     }
 
@@ -690,17 +683,12 @@ pub fn pull_from_windows(cfg: &Config, peer_addr: Option<SocketAddr>, shared: &C
 
 /// Puts received files on the clipboard, as a Finder copy of them would.
 fn put_files(arrival: Arrival, paths: Vec<PathBuf>, shared: &ClipboardShared) {
-    let n = paths.len();
-    let shared = shared.clone();
-    arrival.put(format!("{n} copied item(s)"), move || {
-        shared.applying(Content::Files(paths.clone()));
-        match Clipboard::new().and_then(|mut cb| cb.set().file_list(&paths)) {
-            Ok(()) => println!("[file-copy] {n} item(s) copied on Windows are on the clipboard."),
-            Err(e) => {
-                shared.not_applied();
-                eprintln!("[file-copy] Received {n} item(s) but couldn't put them on the clipboard: {e}");
-            }
-        }
+    arrival.put(shared, move || {
+        Some(Ready {
+            content: Content::Files(paths.clone()),
+            what: format!("{} copied file(s) or folder(s)", paths.len()),
+            write: Box::new(move || Clipboard::new()?.set().file_list(&paths)),
+        })
     });
 }
 
@@ -808,8 +796,9 @@ fn serve_pending(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option
     let hs = build_clipboard_handshake(answer, cfg.machine_id, &cfg.machine_name);
     channel.clipboard_handshake(&mut stream, &hs, true)?;
 
-    // A pull carries one file, so only the first of several. In practice
-    // Windows never pulls (see push_to_windows), this is for completeness.
+    // A pull carries one file, so only the first of several. Windows
+    // usually asks for a push instead (see push_to_windows); it only pulls
+    // over a message connection it opened itself.
     let first = pending.lock().unwrap().as_ref().and_then(|o| outbound_items(o).into_iter().next());
     let Some(item) = first else {
         let header = build_file_header(0, "Nothing currently available");
@@ -823,8 +812,8 @@ fn serve_pending(mut stream: TcpStream, cfg: &Config, pending: &Arc<Mutex<Option
 /// and pushes the pending big-path content (a dragged file, or a big
 /// image). This is how Windows fetches anything big from this bridge: it
 /// only pulls over a message connection it opened itself
-/// (`IsConnectedByAClientSocketTo` in real MWB), never opens one to us, and
-/// so asks us to push instead. `post_action` is echoed from the ask and
+/// (`IsConnectedByAClientSocketTo` in real MWB), and usually asks us to push
+/// instead. `post_action` is echoed from the ask and
 /// tells Windows what to do with the data (save a drop to its desktop, or
 /// put it on the clipboard). Several dragged files go one per connection:
 /// Windows takes one file per transfer, but accepts further pushes.
@@ -1111,34 +1100,37 @@ mod watcher_tests {
         Content::Files(names.iter().map(PathBuf::from).collect())
     }
 
+    fn from_windows(content: Content) -> Synced<Content> {
+        let mut synced = Synced::new(None);
+        synced.apply(content, || Ok::<_, ()>(())).unwrap();
+        synced
+    }
+
     #[test]
     fn a_copy_made_here_is_sent_and_what_came_from_windows_is_not() {
-        let shared = ClipboardShared::new();
-        shared.applying(files(&["/cache/a.txt"]));
-        assert!(new_copy(files(&["/cache/a.txt"]), &shared).is_none());
-        assert!(matches!(new_copy(files(&["/b.txt"]), &shared), Some(ClipboardEvent::Files(f)) if f == [PathBuf::from("/b.txt")]));
-        assert!(matches!(new_copy(Content::Text("hi".into()), &shared), Some(ClipboardEvent::Text(t)) if t == "hi"));
+        let mut synced = from_windows(files(&["/cache/a.txt"]));
+        assert!(!synced.is_new(files(&["/cache/a.txt"])));
+        assert!(synced.is_new(files(&["/b.txt"])));
+        assert!(synced.is_new(Content::Text("hi".into())));
         // Copied here again, after something else: a new copy, though it
         // once came from Windows.
-        assert!(new_copy(files(&["/cache/a.txt"]), &shared).is_some());
+        assert!(synced.is_new(files(&["/cache/a.txt"])));
     }
 
     #[test]
     fn an_image_from_windows_is_told_by_its_pixels() {
-        let shared = ClipboardShared::new();
         let pixels = |v: u8| Content::Image(2, 2, vec![v; 16]);
-        shared.applying(pixels(1));
-        assert!(new_copy(pixels(1), &shared).is_none());
-        assert!(matches!(new_copy(pixels(2), &shared), Some(ClipboardEvent::Image(_))));
-        assert!(matches!(new_copy(pixels(1), &shared), Some(ClipboardEvent::Image(_))));
+        let mut synced = from_windows(pixels(1));
+        assert!(!synced.is_new(pixels(1)));
+        assert!(synced.is_new(pixels(2)));
+        assert!(matches!(event_for(pixels(2)), Some(ClipboardEvent::Image(_))));
     }
 
     #[test]
     fn accented_file_names_are_the_same_however_they_are_written() {
-        let shared = ClipboardShared::new();
-        shared.applying(files(&["/cache/poro\u{10d}ilo.txt"]));
-        assert!(new_copy(files(&["/cache/poroc\u{30c}ilo.txt"]), &shared).is_none());
-        assert!(new_copy(files(&["/cache/porocilo.txt"]), &shared).is_some());
+        let mut synced = from_windows(files(&["/cache/poro\u{10d}ilo.txt"]));
+        assert!(!synced.is_new(files(&["/cache/poroc\u{30c}ilo.txt"])));
+        assert!(synced.is_new(files(&["/cache/porocilo.txt"])));
     }
 
     #[test]

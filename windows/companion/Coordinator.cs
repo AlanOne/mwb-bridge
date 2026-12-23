@@ -10,6 +10,7 @@ sealed class Coordinator
     readonly Control _ui;
     readonly CatcherWindow _catcher = new();
     readonly SourceWindow _source = new();
+    readonly ReleaseWatch _release = new();
     readonly System.Windows.Forms.Timer _raise = new() { Interval = 100 };
 
     public Func<uint, object, bool>? SendToBridge { get; set; }
@@ -86,6 +87,7 @@ sealed class Coordinator
     public void OnActive()
     {
         _bridgeActive = true;
+        _release.Stop();
         if (_catching) return;
         Log.Write($"[to-mac] The bridge's machine is active (left button {(Native.LeftButtonDown() ? "down" : "up")} as Windows reports it), watching for a drag.");
         _catching = true;
@@ -173,6 +175,9 @@ sealed class Coordinator
     public void OnInactive(InactiveMsg inactive, uint version)
     {
         _bridgeActive = false;
+        // Something may be on its way here in a drag: its offer comes once
+        // the Mac has listed its files, and the button may be let go before.
+        if (inactive.ButtonHeld == true && !Native.LeftButtonDown()) _release.Start();
         if (_releaseOwed)
         {
             _releaseOwed = false;
@@ -184,7 +189,7 @@ sealed class Coordinator
             }
             else
             {
-                Native.LeftButton(down: false);
+                LetGo();
                 Log.Write("[to-windows] Windows has control again: letting go of the press a drag that didn't start left behind.");
             }
         }
@@ -223,7 +228,7 @@ sealed class Coordinator
         // enough for the release to land on it, unless that new catch
         // needs it.
         _catcher.ShowOver(SystemInformation.VirtualScreen);
-        Native.LeftButton(down: false);
+        LetGo();
         _endingLeftoverSince = DateTime.UtcNow;
         _catching = _caughtDrag = _offered = _leftoverEnded = false;
         var session = ++_catchSession;
@@ -233,6 +238,13 @@ sealed class Coordinator
             _raise.Stop();
             _catcher.Hide();
         });
+    }
+
+    /// Injects a release of the left button.
+    void LetGo()
+    {
+        _release.IgnoreNext();
+        Native.LeftButton(down: false);
     }
 
     void HideCatcher()
@@ -413,6 +425,13 @@ sealed class Coordinator
             return;
         }
         Log.Write($"[to-windows] Drag {drop.Id}: {drop.Paths.Length} file(s) from the bridge, starting a drag here.");
+        if (_release.Released)
+        {
+            _release.Stop();
+            Log.Write($"[to-windows] Drag {drop.Id} was let go before it could start here, saving its files to the desktop instead.");
+            drop.SaveToDesktopWhenComplete();
+            return;
+        }
         Log.Write($"[to-windows] Cursor at {Cursor.Position}, left button {(Native.LeftButtonDown() ? "down" : "up")} as Windows sees it.");
         if (!Native.LeftButtonDown())
         {
@@ -431,11 +450,13 @@ sealed class Coordinator
             {
                 press.Dispose();
                 if (_pendingSource != drop) return;
-                if (_bridgeActive)
+                var released = _release.Released;
+                _release.Stop();
+                if (_bridgeActive || released)
                 {
                     _pendingSource = null;
                     _source.Hide();
-                    Log.Write($"[to-windows] Drag {drop.Id}: control went back to the bridge's machine before the press, saving its files to the desktop instead.");
+                    Log.Write($"[to-windows] Drag {drop.Id}: {(released ? "let go" : "control went back to the bridge's machine")} before the press, saving its files to the desktop instead.");
                     drop.SaveToDesktopWhenComplete();
                     return;
                 }
@@ -461,7 +482,7 @@ sealed class Coordinator
                     // Never injected while the other machine has control:
                     // it would get the release. Owed until Windows has it.
                     if (pressed && _bridgeActive) _releaseOwed = true;
-                    else if (pressed) Native.LeftButton(down: false);
+                    else if (pressed) LetGo();
                     Log.Write($"[to-windows] Drag {drop.Id} didn't start, saving its files to the desktop instead.");
                     drop.SaveToDesktopWhenComplete();
                 }
@@ -626,7 +647,7 @@ sealed class Coordinator
             if (Cursor.Position == parked) return;
             poll.Dispose();
             _releaseOwed = false;
-            Native.LeftButton(down: false);
+            LetGo();
             Log.Write("[to-windows] Windows has control again after the bridge went away: letting go of the press a drag that didn't start left behind.");
         };
         poll.Start();

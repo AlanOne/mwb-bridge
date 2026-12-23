@@ -23,6 +23,9 @@ pub struct Link {
     /// Where the companion listens, for data connections.
     addr: Mutex<Option<SocketAddr>>,
     connected: AtomicBool,
+    /// Whether this Mac has control, for a companion that connects while it
+    /// does (see `set_active`).
+    active: AtomicBool,
     /// Offers of files dragged on Windows, waiting for the network thread.
     offers: Mutex<Vec<Offer>>,
     /// Offers of files copied on Windows, waiting for the network thread.
@@ -57,6 +60,7 @@ pub fn start(config: Arc<Mutex<Config>>, peer: fn() -> Option<SocketAddr>) {
         writer: Mutex::new(None),
         addr: Mutex::new(None),
         connected: AtomicBool::new(false),
+        active: AtomicBool::new(false),
         offers: Mutex::new(Vec::new()),
         clipboard_offers: Mutex::new(Vec::new()),
         config,
@@ -71,14 +75,17 @@ pub fn start(config: Arc<Mutex<Config>>, peer: fn() -> Option<SocketAddr>) {
 }
 
 /// Closes the control connection once the bridge is no longer connected to
-/// that companion's PC (moved to another PC, or disconnected), which ends
+/// that companion's PC at that address (it moved to another PC or from Wi-Fi
+/// to the cable, or disconnected), which ends
 /// the blocked read in `session` so `run` reconnects where it should.
 fn watch(link: Arc<Link>, peer: fn() -> Option<SocketAddr>) {
     loop {
         std::thread::sleep(Duration::from_secs(2));
-        let companion_ip = link.addr.lock().unwrap().map(|a| a.ip());
-        if link.is_connected() && companion_ip != peer().map(|p| p.ip()) {
-            println!("[companion] The bridge left the companion's PC, disconnecting from it.");
+        // The whole address: an IPv6 link-local one is the same on Wi-Fi and
+        // on the cable but for its scope, and files should move along.
+        let addr = *link.addr.lock().unwrap();
+        if link.is_connected() && addr != peer().map(|p| with_port(p, proto::COMPANION_PORT)) {
+            println!("[companion] The bridge is no longer connected at the companion's address, disconnecting from it.");
             if let Some(w) = link.writer.lock().unwrap().as_ref() {
                 let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
             }
@@ -89,7 +96,8 @@ fn watch(link: Arc<Link>, peer: fn() -> Option<SocketAddr>) {
 fn run(link: Arc<Link>, peer: fn() -> Option<SocketAddr>) {
     let mut last_error = String::new();
     loop {
-        if let Some(addr) = peer().map(|p| with_port(p, proto::COMPANION_PORT)) {
+        let tried = peer().map(|p| with_port(p, proto::COMPANION_PORT));
+        if let Some(addr) = tried {
             match link.session(addr) {
                 Ok(()) => last_error.clear(),
                 Err(e) => {
@@ -105,8 +113,24 @@ fn run(link: Arc<Link>, peer: fn() -> Option<SocketAddr>) {
             link.connected.store(false, Ordering::SeqCst);
             *link.writer.lock().unwrap() = None;
         }
-        std::thread::sleep(Duration::from_secs(5));
+        // Again in five seconds, or as soon as the bridge has (re)connected
+        // to a PC, or moved to another address of it.
+        let mut reconnected = false;
+        for _ in 0..20 {
+            let now = peer().map(|p| with_port(p, proto::COMPANION_PORT));
+            if now.is_some() && (reconnected || now != tried) {
+                break;
+            }
+            reconnected |= now.is_none();
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
+}
+
+/// An offer's file names for the log, the first 20 of them.
+fn name_list(offer: &Offer) -> String {
+    let names: Vec<&str> = offer.files.iter().take(20).map(|f| f.name.as_str()).collect();
+    format!("{}{}", names.join(", "), if offer.files.len() > 20 { ", ..." } else { "" })
 }
 
 fn with_port(addr: SocketAddr, port: u16) -> SocketAddr {
@@ -129,11 +153,22 @@ impl Link {
             eprintln!("[companion] Couldn't turn on TCP keepalive: {e}");
         }
         let read_half = stream.try_clone()?;
+        // Something that takes the connection but never answers mustn't
+        // hold this up for good; after that, silence is normal.
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let (mut writer, mut reader) = proto::open(stream, read_half, &cfg.security_key)?;
+        reader.get_ref().set_read_timeout(None)?;
         writer.write_json(proto::HELLO, &Hello::control(&cfg.machine_name))?;
         *self.addr.lock().unwrap() = Some(addr);
-        *self.writer.lock().unwrap() = Some(writer);
-        self.connected.store(true, Ordering::SeqCst);
+        {
+            // Under the lock, see `tell_active`.
+            let mut slot = self.writer.lock().unwrap();
+            if self.active.load(Ordering::SeqCst) {
+                writer.write_frame(proto::ACTIVE, &[])?;
+            }
+            *slot = Some(writer);
+            self.connected.store(true, Ordering::SeqCst);
+        }
         println!("[companion] Connected to the companion at {addr}.");
         loop {
             // Blocks until the companion says something; `watch` cuts the
@@ -141,16 +176,14 @@ impl Link {
             match reader.read_frame() {
                 Ok((proto::OFFER_TO_MAC, body)) => match serde_json::from_slice::<Offer>(&body) {
                     Ok(offer) => {
-                        let names: Vec<&str> = offer.files.iter().map(|f| f.name.as_str()).collect();
-                        println!("[companion] Windows offers drag {}: {}", offer.id, names.join(", "));
+                        println!("[companion] Windows offers drag {}: {}", offer.id, name_list(&offer));
                         self.offers.lock().unwrap().push(offer);
                     }
                     Err(e) => eprintln!("[companion] Unreadable offer: {e}"),
                 },
                 Ok((proto::CLIPBOARD_TO_MAC, body)) => match serde_json::from_slice::<Offer>(&body) {
                     Ok(offer) => {
-                        let names: Vec<&str> = offer.files.iter().map(|f| f.name.as_str()).collect();
-                        println!("[companion] Files copied on Windows ({}): {}", offer.id, names.join(", "));
+                        println!("[companion] Files copied on Windows ({}): {}", offer.id, name_list(&offer));
                         self.clipboard_offers.lock().unwrap().push(offer);
                     }
                     Err(e) => eprintln!("[companion] Unreadable clipboard offer: {e}"),
@@ -181,12 +214,38 @@ impl Link {
         self.connected.store(false, Ordering::SeqCst);
     }
 
+    /// Control came to this Mac. A companion that connects from now on is
+    /// told by its own session, which holds the same lock while it does, so
+    /// each companion gets every ACTIVE and INACTIVE, in order.
+    pub fn tell_active(&self) {
+        let mut writer = self.writer.lock().unwrap();
+        self.active.store(true, Ordering::SeqCst);
+        self.write_frame(&mut writer, proto::ACTIVE, &[]);
+    }
+
+    /// Control left this Mac.
+    pub fn tell_inactive(&self, inactive: &proto::Inactive) {
+        let json = serde_json::to_vec(inactive).unwrap_or_default();
+        let mut writer = self.writer.lock().unwrap();
+        self.active.store(false, Ordering::SeqCst);
+        self.write_frame(&mut writer, proto::INACTIVE, &json);
+    }
+
+    /// The bridge's connection ended, and with it whatever control this Mac
+    /// had (the companion notices the end of its own connection).
+    pub fn forget_active(&self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
     }
 
     fn send_frame(&self, frame: u32, payload: &[u8]) -> bool {
-        let mut writer = self.writer.lock().unwrap();
+        self.write_frame(&mut self.writer.lock().unwrap(), frame, payload)
+    }
+
+    fn write_frame(&self, writer: &mut Option<FrameWriter<TcpStream>>, frame: u32, payload: &[u8]) -> bool {
         let Some(w) = writer.as_mut() else { return false };
         match w.write_frame(frame, payload) {
             Ok(()) => true,
@@ -209,10 +268,6 @@ impl Link {
             Ok(json) => self.send_frame(frame, &json),
             Err(_) => false,
         }
-    }
-
-    pub fn send_empty(&self, frame: u32) -> bool {
-        self.send_frame(frame, &[])
     }
 
     /// Stops every transfer going on (the menu bar's "Cancel Transfer").
@@ -302,8 +357,7 @@ impl Link {
                 give_back(paths);
                 return;
             }
-            let names: Vec<&str> = offer.files.iter().take(20).map(|f| f.name.as_str()).collect();
-            println!("[companion] Sending {what} {id} to Windows: {}{}", names.join(", "), if offer.files.len() > 20 { ", ..." } else { "" });
+            println!("[companion] Sending {what} {id} to Windows: {}", name_list(&offer));
             match link.put_files(id, &files) {
                 Ok(()) => println!("[companion] Sent {what} {id}'s {} file(s).", files.len()),
                 Err(e) => {

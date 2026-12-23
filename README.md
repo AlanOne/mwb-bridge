@@ -131,6 +131,9 @@ only, not yet live-tested):
 - **Big transfers** are streamed a megabyte at a time both ways, so a
   100MB file no longer takes 200MB of memory, and clipboard text and
   images go out in one write instead of one per 64-byte package.
+- **The companion link** comes up right after the bridge (re)connects, not
+  up to five seconds later, and a companion that connects while the cursor
+  is already on the Mac is told so, so a drag started then isn't missed.
 - **Reconnecting** starts after 250ms instead of 3s, backing off to 4s
   while attempts fail. Each connection also skips most of its key
   derivation (about 30ms each, see `daemon/PROTOCOL.md`), and files
@@ -187,8 +190,10 @@ is left alone, so its screen can still go dark.
 
 **Wired over Wi-Fi**: when Windows answers on both an Ethernet cable and
 Wi-Fi (mDNS returns an address per interface), the bridge tries the wired
-addresses first, and a connection that ended up on Wi-Fi moves to the
-cable once a wired path appears. Live-found: the same PC answered in under
+addresses first (the one that worked last before the others), and a
+connection that ended up on Wi-Fi moves to the cable once a wired path
+appears. An address that doesn't answer holds up the next one for 0.3
+seconds, and Wi-Fi for 1.5 (3 each before 2026-12-23). Live-found: the same PC answered in under
 1 ms over the cable versus 50 ms on average (135 ms worst) over Wi-Fi,
 where input arrived in bursts. See `daemon/macos/src/route.rs`.
 
@@ -202,8 +207,8 @@ out to be Windows asking the Mac to push instead (`ClipboardAsk`, see
   takes one received file per transfer, so a multi-file copy sends its
   first), 100MB max, no folders; with it (see **Windows companion app**
   below), any number of files and folders, of any size.
-- **Images over 1MB arrive at full size** (type-checked only, not yet
-  live-tested): a downscaled copy that fits the small path goes at once
+- **Images over 1MB arrive at full size** (seen live in the log: Windows
+  fetched 1.8 and 3.0 MB screenshots; pasting one not yet checked): a downscaled copy that fits the small path goes at once
   (a busy 2560x1440 screenshot arrives around 1046x588), then the
   full-size PNG is offered over the big path, and Windows' clipboard gets
   it in place of the small one when Windows fetches it (`ClipboardAsk`).
@@ -464,7 +469,8 @@ connections, turns Windows' own away and doesn't reconnect until you
 choose **Connect** in the same menu. A slash crosses out the menu bar icon
 meanwhile. The choice survives restarts and logins (it's kept as a file
 called `disconnected` next to config.json). **Quit** hands the cursor
-back the same way and now really quits: the LaunchAgent only restarts the
+back the same way, waits until every key and button held here has been let
+go of (as "Restart App" does too), and now really quits: the LaunchAgent only restarts the
 app after a crash or "Restart App", so it stays stopped until you open
 "MWB Mac Bridge" again or log in. Live-tested 2026-11-24: starting
 disconnected from that file, refusing Windows meanwhile, and reconnecting
@@ -528,7 +534,7 @@ AltGr can't type anything there: in Ghostty, `macos-option-as-alt = left`.
 so Ctrl+C/V/Z/... work as on Windows, except in terminals, where Ctrl stays a
 real Ctrl and Ctrl+Shift+C/V copy/paste. Also Home/End and Ctrl+Home/End in
 text fields, Ctrl+arrows/Backspace/Delete by word, Alt+Tab, Alt+F4, a lone
-Win tap for Spotlight, Win+E for a Finder window, Win+Shift+S to snip to the
+Win tap (not Win+click or Win+scroll) for Spotlight, Win+E for a Finder window, Win+Shift+S to snip to the
 clipboard, Print Screen for the whole screen to the clipboard, and Finder's
 Enter/Backspace/Delete/F2. Rules live in `daemon/macos/src/windows_keys.rs`.
 
