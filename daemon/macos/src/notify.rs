@@ -14,6 +14,10 @@ use objc2_user_notifications::{UNAuthorizationOptions, UNMutableNotificationCont
 /// notification again within this long isn't shown.
 const REPEAT_AFTER: Duration = Duration::from_secs(10);
 
+const NO_NOTIFICATIONS: &str = "(notifications: not allowed, problems are only logged; System Settings > Notifications changes that)";
+/// UNErrorCodeNotificationsNotAllowed.
+const NOT_ALLOWED: isize = 1;
+
 /// The notification center, or `None` when not running as the packaged app
 /// (`cargo run`, tests): asking for it without a bundle raises an exception.
 fn center() -> Option<objc2::rc::Retained<UNUserNotificationCenter>> {
@@ -28,8 +32,10 @@ pub fn ask_permission() {
     let answered = RcBlock::new(|granted: Bool, error: *mut NSError| {
         // SAFETY: null, or an error that lives as long as this call.
         match unsafe { error.as_ref() } {
+            // How macOS answers after "Don't Allow", now or earlier.
+            Some(e) if e.code() == NOT_ALLOWED => println!("{NO_NOTIFICATIONS}"),
             Some(e) => eprintln!("(notifications: macOS refused them: {})", e.localizedDescription()),
-            None if !granted.as_bool() => println!("(notifications: not allowed in System Settings, problems are only logged)"),
+            None if !granted.as_bool() => println!("{NO_NOTIFICATIONS}"),
             None => {}
         }
     });

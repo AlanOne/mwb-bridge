@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use arboard::{Clipboard, ImageData};
-use flate2::read::DeflateDecoder;
 use image::ExtendedColorType;
 use image::codecs::png::PngEncoder;
 use image::ImageEncoder;
@@ -27,6 +26,9 @@ use mwb_protocol::channel::{Channel, Purpose, Role};
 use mwb_protocol::clipboard_sync::Synced;
 use mwb_protocol::config::Config;
 use mwb_protocol::mwb_protocol::*;
+use mwb_protocol::rich_text::{MAX_TEXT_WITH_FORMATTING, RichText};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString};
+use objc2_foundation::{NSData, NSString};
 
 // The separate "clipboard server" port (BASE_PORT) that big-path bytes
 // travel over — a distinct TCP connection from the message server, opened
@@ -43,7 +45,8 @@ pub struct LocalCopy {
 }
 
 pub enum ClipboardEvent {
-    Text(String),
+    /// Encoded for Windows, and what it is for the log.
+    Text { payload: Vec<u8>, summary: String },
     Image(Vec<u8>),    // PNG bytes, small-path (<1MB)
     // An image too big for the small path: a downscaled copy that fits it
     // (sent at once, so something arrives even if Windows never fetches
@@ -82,7 +85,7 @@ fn outbound_items(outbound: &Outbound) -> Vec<Item> {
 /// What a clipboard change left on the clipboard, as the watcher reads it.
 #[derive(Clone)]
 enum Content {
-    Text(String),
+    Text(RichText),
     /// Width, height and decoded RGBA pixels, *not* PNG container bytes: see
     /// `decode_image`'s doc comment for why the comparison
     /// has to happen on pixels.
@@ -93,7 +96,9 @@ enum Content {
 impl PartialEq for Content {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Text(a), Self::Text(b)) => a == b,
+            // Not by the formatting, which doesn't come back from the
+            // pasteboard just as it was put there.
+            (Self::Text(a), Self::Text(b)) => a.text == b.text,
             (Self::Image(aw, ah, a), Self::Image(bw, bh, b)) => (aw, ah, a) == (bw, bh, b),
             // The pasteboard hands back `č` as `c` and a combining caron,
             // where Windows' names have the one character.
@@ -132,12 +137,12 @@ impl ClipboardShared {
 
     /// Puts `ready` from Windows on the clipboard, in a way the watcher
     /// won't take for a copy made here.
-    fn apply(&self, ready: Ready) {
+    fn apply(&self, ready: Ready, arrival: u64) {
         match self.synced.lock().unwrap().apply(ready.content, ready.write) {
             Ok(()) => println!("(clipboard: {} from Windows is on the clipboard)", ready.what),
             Err(e) => {
                 eprintln!("(clipboard: couldn't put {} from Windows on the clipboard: {e})", ready.what);
-                crate::notify::problem("Copy from Windows failed", &format!("Couldn't put it on the clipboard: {e}"));
+                crate::notify::copy_problem(&crate::notify::FROM_WINDOWS, arrival, "Copy from Windows failed", &format!("Couldn't put it on the clipboard: {e}"));
             }
         }
     }
@@ -189,6 +194,8 @@ pub fn set_sync(on: bool) {
     let _ = SYNC.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |sync| ((sync % 2 == 0) != on).then_some(sync + 1));
     // Windows may still ask for the last copy, or be getting it: too late.
     copied();
+    // Nor does anyone need to hear that an earlier one didn't get here.
+    crate::notify::copied(&crate::notify::FROM_WINDOWS, latest_arrival());
     if !on && let Some(link) = crate::companion::link() {
         // On a thread: this is the menu's, and telling the companion can
         // take a while.
@@ -256,13 +263,16 @@ impl Arrival {
                     objc2::rc::autoreleasepool(|_| {
                         // Decoded first: anything copied here meanwhile is
                         // newer, and the check right before writing sees it.
-                        let Some(ready) = decode() else { return };
+                        let Some(ready) = decode() else {
+                            arrival.failed("What Windows sent couldn't be read");
+                            return;
+                        };
                         let what = ready.what.clone();
                         if !arrival.still_synced() {
                             println!("(clipboard: syncing was paused, not putting {what} from Windows on the clipboard)");
                             return;
                         }
-                        if !writes.put(arrival, pasteboard_change_count, || shared.apply(ready)) {
+                        if !writes.put(arrival, pasteboard_change_count, || shared.apply(ready, arrival.id)) {
                             println!("(clipboard: {what} from Windows arrived after something newer was copied: not putting it on the clipboard)");
                         }
                     });
@@ -319,108 +329,41 @@ fn cache_dir() -> PathBuf {
     PathBuf::from(home).join("Library/Caches/mwb-mac-bridge")
 }
 
-/// Decodes text as Windows sends it: raw-DEFLATE-inflate, UTF-16LE-decode,
-/// strip the `"TXT" + text + SEP` wrapper, see PROTOCOL.md's clipboard
-/// section.
-fn decode_text(compressed: &[u8]) -> Option<Ready> {
-    let mut inflated = Vec::new();
-    if let Err(e) = DeflateDecoder::new(compressed).read_to_end(&mut inflated) {
-        eprintln!("(clipboard: failed to inflate incoming text, ignoring: {e})");
-        return None;
-    }
-    let utf16: Vec<u16> = inflated.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-    let decoded = String::from_utf16_lossy(&utf16);
-
-    let Some(text) = decoded.split(CLIPBOARD_SEP).find_map(|frag| frag.strip_prefix("TXT")) else {
-        // Some Windows copies (seen live from a browser, 2026-09-29) arrive
-        // as an `HTM` fragment only — CF_HTML, no plain-text fragment at
-        // all. Apply those as HTML plus a tag-stripped plain-text
-        // alternative, so both rich and plain paste targets get something.
-        if let Some(cf_html) = decoded.split(CLIPBOARD_SEP).find_map(|frag| frag.strip_prefix("HTM")) {
-            return Some(decode_html(cf_html));
+/// Decodes text as Windows sends it, with its formatting.
+fn decode_text(payload: &[u8]) -> Option<Ready> {
+    match RichText::decode(payload) {
+        Ok(rich) => Some(Ready {
+            what: rich.summary(),
+            content: Content::Text(rich.clone()),
+            write: Box::new(move || write_text(&NSPasteboard::generalPasteboard(), &rich)),
+        }),
+        Err(e) => {
+            eprintln!("(clipboard: ignoring text from Windows: {e})");
+            None
         }
-        let shape: Vec<String> = decoded
-            .split(CLIPBOARD_SEP)
-            .map(|f| {
-                let head: Vec<String> = f.chars().take(4).map(|c| format!("{:04x}", c as u32)).collect();
-                format!("[len={} head={}]", f.chars().count(), head.join(" "))
-            })
-            .collect();
-        // Shape only (tag + length per fragment, first chars' code points),
-        // never the clipboard content itself.
-        eprintln!("(clipboard: no TXT or HTM fragment in incoming data, ignoring: inflated={}B fragments={})", inflated.len(), shape.join(" "));
-        return None;
-    };
+    }
+}
 
-    let text = text.to_string();
-    Some(Ready {
-        content: Content::Text(text.clone()),
-        what: format!("{} chars of text", text.chars().count()),
-        write: Box::new(move || Clipboard::new()?.set_text(text)),
+/// Puts text on a pasteboard, plain and in each format it has: the app
+/// it's pasted in takes the one it likes best.
+fn write_text(pasteboard: &NSPasteboard, rich: &RichText) -> Result<(), arboard::Error> {
+    objc2::rc::autoreleasepool(|_| {
+        pasteboard.clearContents();
+        // SAFETY: AppKit's own constants.
+        let (html, rtf, string) = unsafe { (NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString) };
+        if let Some(content) = &rich.rtf {
+            pasteboard.setData_forType(Some(&NSData::with_bytes(content.as_bytes())), rtf);
+        }
+        if let Some(content) = &rich.html {
+            pasteboard.setString_forType(&NSString::from_str(content), html);
+        }
+        // The one that counts: whatever can't take the others takes this.
+        if pasteboard.setString_forType(&NSString::from_str(&rich.text), string) {
+            Ok(())
+        } else {
+            Err(arboard::Error::Unknown { description: "macOS didn't take the text".into() })
+        }
     })
-}
-
-/// Decodes a CF_HTML payload (`Version:...` header lines, then the HTML
-/// document with the copied part between `<!--StartFragment-->` and
-/// `<!--EndFragment-->`). The header's StartFragment/EndFragment byte
-/// offsets aren't used — they count UTF-8 bytes of Windows' original
-/// buffer, which doesn't survive MWB's UTF-16 round trip reliably; the
-/// comment markers are part of the CF_HTML spec and always present.
-fn decode_html(cf_html: &str) -> Ready {
-    let fragment = match (cf_html.find("<!--StartFragment-->"), cf_html.find("<!--EndFragment-->")) {
-        (Some(a), Some(b)) if a < b => &cf_html[a + "<!--StartFragment-->".len()..b],
-        _ => cf_html.find('<').map_or(cf_html, |i| &cf_html[i..]),
-    };
-    let plain = html_to_plain_text(fragment);
-    let html = fragment.to_string();
-    Ready {
-        // The watcher sees the plain-text alternative via get_text(), so
-        // that's what mustn't be bounced back to Windows as new.
-        content: Content::Text(plain.clone()),
-        what: format!("{} chars of HTML ({} as plain text)", html.chars().count(), plain.chars().count()),
-        write: Box::new(move || Clipboard::new()?.set_html(html, Some(plain))),
-    }
-}
-
-/// Crude but adequate HTML-to-text for the plain-text alternative: block
-/// ends become newlines, tags are dropped, the common entities decoded,
-/// runs of blank lines collapsed. Not a real HTML parser — rich targets get
-/// the actual HTML anyway; this only needs to be sensible in a plain one.
-fn html_to_plain_text(html: &str) -> String {
-    let mut out = String::new();
-    let mut rest = html;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let Some(gt) = rest[lt..].find('>') else {
-            rest = "";
-            break;
-        };
-        let tag = rest[lt + 1..lt + gt].trim_start_matches('/').to_ascii_lowercase();
-        let name = tag.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
-        let is_block = matches!(name, "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
-        if is_block && !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        rest = &rest[lt + gt + 1..];
-    }
-    out.push_str(rest);
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    let mut lines: Vec<&str> = Vec::new();
-    for line in decoded.lines().map(str::trim) {
-        if !(line.is_empty() && lines.last().is_none_or(|l| l.is_empty())) {
-            lines.push(line);
-        }
-    }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
 }
 
 /// Decodes a clipboard image from Windows.
@@ -545,7 +488,7 @@ pub fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared
             continue;
         }
         let applied = shared.synced.lock().unwrap().applied();
-        let Some(content) = read_local_clipboard() else { continue };
+        let Some(content) = read_local_clipboard(change) else { continue };
         let new = {
             let mut synced = shared.synced.lock().unwrap();
             // Something from Windows replaced it while it was being read:
@@ -562,8 +505,9 @@ pub fn run_clipboard_watcher(clip_tx: Sender<LocalCopy>, shared: ClipboardShared
     }
 }
 
-/// What's on the clipboard now that could go to Windows.
-fn read_local_clipboard() -> Option<Content> {
+/// What's on the clipboard now that could go to Windows. `change` is the
+/// pasteboard's change count it's expected to have.
+fn read_local_clipboard(change: isize) -> Option<Content> {
     // A Finder file copy also puts the file's *icon* on the pasteboard as
     // TIFF (and its name as plain text): sending either would clobber
     // Windows' clipboard with a picture of a document icon or a bare file
@@ -581,14 +525,42 @@ fn read_local_clipboard() -> Option<Content> {
     {
         return Some(Content::Image(width, height, rgba));
     }
-    text.map(Content::Text)
+    read_formatting(text?, change).map(Content::Text)
+}
+
+/// `text`, just read from the clipboard, with its formatting. `None` if
+/// something else (than `change`) has been copied meanwhile: the text may be
+/// of either, so it's to be read again.
+fn read_formatting(text: String, change: isize) -> Option<RichText> {
+    if text.len() > MAX_TEXT_WITH_FORMATTING {
+        return Some(RichText::plain(text));
+    }
+    let (html, rtf) = formatting_on(&NSPasteboard::generalPasteboard());
+    (pasteboard_change_count() == change).then_some(RichText { text, html, rtf })
+}
+
+/// The HTML and RTF on a pasteboard, if any.
+fn formatting_on(pasteboard: &NSPasteboard) -> (Option<String>, Option<String>) {
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: AppKit's own constants.
+        let (html, rtf) = unsafe { (NSPasteboardTypeHTML, NSPasteboardTypeRTF) };
+        let html = pasteboard.stringForType(html).map(|html| html.to_string()).filter(|html| !html.trim().is_empty());
+        // RTF is ASCII, but for a few apps that put bytes of some code page
+        // in it: which one can't be told, so it isn't sent.
+        let rtf = pasteboard.dataForType(rtf).and_then(|data| String::from_utf8(data.to_vec()).ok()).filter(|rtf| rtf.is_ascii() && !rtf.is_empty());
+        (html, rtf)
+    })
 }
 
 /// A new copy, as it goes to Windows.
 fn event_for(content: Content) -> Option<ClipboardEvent> {
     match content {
         Content::Files(files) => Some(ClipboardEvent::Files(files)),
-        Content::Text(text) => Some(ClipboardEvent::Text(text)),
+        // Encoded here, not on the input thread.
+        Content::Text(rich) => {
+            let encoded = rich.encode();
+            Some(ClipboardEvent::Text { payload: encoded.payload, summary: encoded.summary })
+        }
         Content::Image(width, height, rgba) => image_event(width, height, &rgba),
     }
 }
@@ -1239,7 +1211,7 @@ mod watcher_tests {
         let mut synced = from_windows(files(&["/cache/a.txt"]));
         assert!(!synced.is_new(files(&["/cache/a.txt"])));
         assert!(synced.is_new(files(&["/b.txt"])));
-        assert!(synced.is_new(Content::Text("hi".into())));
+        assert!(synced.is_new(Content::Text(RichText::plain("hi"))));
         // Copied here again, after something else: a new copy, though it
         // once came from Windows.
         assert!(synced.is_new(files(&["/cache/a.txt"])));
@@ -1259,6 +1231,21 @@ mod watcher_tests {
         assert_eq!(refusal(r"C:\Users\a\My - Stuff - Folder is not supported, zip it first!"), "My - Stuff: Folder is not supported, zip it first");
         assert_eq!(refusal(r"C:\Users\a\gone.txt not found!"), "gone.txt not found");
         assert_eq!(refusal(r"C:\Users\a\none.txt"), "none.txt is empty");
+    }
+
+    #[test]
+    fn formatted_text_goes_on_the_pasteboard_and_back() {
+        // One of its own, not the user's clipboard.
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        let copied = RichText { text: "Živjo".into(), html: Some("<b>Živjo</b>".into()), rtf: Some("{\\rtf1 \\b \\u381?ivjo}".into()) };
+        write_text(&pasteboard, &copied).unwrap();
+        let text = pasteboard.stringForType(unsafe { NSPasteboardTypeString }).unwrap().to_string();
+        let (html, rtf) = formatting_on(&pasteboard);
+        assert_eq!(RichText { text, html, rtf }, copied);
+        write_text(&pasteboard, &RichText::plain("plain")).unwrap();
+        assert_eq!(formatting_on(&pasteboard), (None, None));
+        // SAFETY: a plain method without arguments, missing from the bindings.
+        let () = unsafe { objc2::msg_send![&*pasteboard, releaseGlobally] };
     }
 
     #[test]

@@ -391,10 +391,10 @@ fn run_session(
                 powertoys_only = true;
             }
             match latest {
-                Some(ClipboardEvent::Text(text)) => {
-                    let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &text);
+                Some(ClipboardEvent::Text { payload, summary }) => {
+                    let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &payload);
                     channel.send_packages(stream, magic_number, packages)?;
-                    println!("[client] Sent clipboard text ({} chars) to peer.", text.chars().count());
+                    println!("[client] Sent {summary} to peer.");
                 }
                 Some(ClipboardEvent::Image(png_bytes)) => {
                     let len = png_bytes.len();

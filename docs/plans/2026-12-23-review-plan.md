@@ -71,11 +71,16 @@ companion not hearing that the bridge's connection dropped mid-drag.
 
 ## Batch 4: formatted text
 
-- [ ] HTML and RTF next to the plain text, both ways.
+Its review also found, fixed too: formatting lost when something was copied
+while the clipboard was being read, HTML with many `&` taking minutes, big
+copies packed several times over, comments and scripts taken for the page's
+body, Excel's borders, and unreadable content from Windows only being logged.
+
+- [x] HTML and RTF next to the plain text, both ways.
 
 ## Batch 5: Linux catch-up
 
-- [ ] `ClipboardAsk`, several PCs, HTML-only copies, diagnostics, handing
-      control back, and a companion client for file copies. Drag-and-drop
-      on Wayland stays a separate project. The build can only be
-      type-checked and unit-tested from here.
+- [ ] `ClipboardAsk`, several PCs, diagnostics, handing control back, and
+      a companion client for file copies. Drag-and-drop on Wayland stays a
+      separate project. The build can only be type-checked and unit-tested
+      from here.

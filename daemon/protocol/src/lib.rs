@@ -8,3 +8,4 @@ pub mod companion;
 pub mod net;
 pub mod clipboard_sync;
 pub mod file_uri;
+pub mod rich_text;

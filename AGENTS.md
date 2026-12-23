@@ -49,7 +49,8 @@ turns MWB's Mouse/Keyboard packages into local input.
   (`channel.rs` speaks v0.102 and v0.103+, whichever the PC does),
   framing, handshake, clipboard chunking, file-transfer framing,
   Mouse/Keyboard decoding (`input_handling.rs`), Windows VK to evdev
-  translation (`vk_keycode.rs`), drag-and-drop packages (`drag_drop.rs`) and
+  translation (`vk_keycode.rs`), drag-and-drop packages (`drag_drop.rs`),
+  text with formatting (`rich_text.rs`) and
   the JSON config/status format (`config.rs`). Both platform builds use it
   unchanged.
 - `daemon/linux/` (`mwb_omarchy_bridge`, binary `daemon`): injects input
@@ -196,8 +197,9 @@ Most work since early November 2026 went into the macOS build. On Linux:
   moves on to the next PC when a handshake fails.
 - **No drag-and-drop** in either direction. On Wayland this needs a real
   drag source under the cursor, which is the hardest item here.
-- **No HTML-only clipboard handling**, so a Windows copy that has only HTML
-  (seen from browsers) probably arrives empty.
+- **Plain text only.** The Mac syncs HTML and RTF next to the text both
+  ways (`rich_text.rs`, shared). Linux sends and applies just the text,
+  since `wl-copy` offers one type at a time.
 - **No big-image downscaling** for Linux to Windows (the Mac shrinks images
   over 1 MB to fit the small path). Answering `ClipboardAsk` may make this
   unnecessary.

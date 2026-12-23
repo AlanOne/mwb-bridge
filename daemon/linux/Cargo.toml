@@ -5,7 +5,6 @@ edition = "2024"
 
 [dependencies]
 mwb_protocol = { path = "../protocol" }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 memfd = "0.6.6"
 rand = "0.10.2"
 serde_json = "1"

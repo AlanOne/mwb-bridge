@@ -481,9 +481,6 @@ impl Transfers {
     /// it was cancelled already.
     pub fn begin(&self, id: u64, sending: bool, total: u64) -> Option<TransferGuard<'_>> {
         use std::sync::atomic::{AtomicBool, AtomicU64};
-        if self.cancelled.lock().unwrap().contains(&id) {
-            return None;
-        }
         let transfer = std::sync::Arc::new(Transfer {
             sending,
             total,
@@ -493,7 +490,12 @@ impl Transfers {
             stream: std::sync::Mutex::new(None),
         });
         self.active.lock().unwrap().insert(id, transfer.clone());
-        Some(TransferGuard { transfers: self, id, transfer })
+        let guard = TransferGuard { transfers: self, id, transfer };
+        // Looked at last, or a cancel just before that would be missed.
+        if self.cancelled.lock().unwrap().contains(&id) {
+            return None;
+        }
+        Some(guard)
     }
 
     /// Cancels offer `id`: its transfer stops (its data connection is cut)

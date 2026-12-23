@@ -1404,7 +1404,6 @@ dependencies = [
  "block2 0.6.2",
  "core-foundation",
  "core-graphics",
- "flate2",
  "image",
  "libc",
  "muda",
@@ -1424,7 +1423,6 @@ dependencies = [
 name = "mwb_omarchy_bridge"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "memfd",
  "mwb_protocol",
  "rand",

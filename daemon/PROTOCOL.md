@@ -423,10 +423,31 @@ The payload is **not** just raw UTF-16 text:
    without any wrapper).
 4. Chunk the compressed bytes per the framing above.
 
-This repo's `apply_incoming_clipboard_text` (receive) and
-`build_clipboard_text_packages` (send, `mwb_protocol.rs`) mirror this exactly,
-`"TXT"`-tagged only — `RTF`/`HTM` fragments are neither produced nor parsed,
-matching the text-only scope. There's also a 20MB cap on the input string
+`RichText` (`rich_text.rs`) does this both ways, for both bridges:
+`RichText::decode` for what Windows sends, and `RichText::encode` for the
+payload that `build_clipboard_text_packages` chunks. The Mac sends and
+applies all three formats, Linux only the plain text. Details that matter:
+
+- The `HTM` fragment is Windows' CF_HTML (`Version:0.9`, then `StartHTML`,
+  `EndHTML`, `StartFragment` and `EndFragment` as **byte** offsets into the
+  UTF-8 text, then a document with `<!--StartFragment-->` and
+  `<!--EndFragment-->` around the copied part). Windows puts what it
+  receives on the clipboard as it is, so it has to be valid. What Windows
+  sends is read by those comments, since the offsets don't survive being
+  turned into UTF-16.
+- Excel's copied part starts inside its `<table>`, and is styled by that tag
+  and a `<style>` in the head, so both are put back around it.
+- `RTF` is bytes in a code page to Windows and a string on the wire, so
+  anything outside ASCII is written as `\u` escapes, each in a `{\uc1...}`
+  group of its own.
+- A Windows copy can come as `HTM` alone (seen from a browser); its text is
+  taken from the HTML then.
+- Formatting is left out when the compressed payload would be over 256 KB
+  with it (first the RTF, then the HTML), as it shares the connection with
+  the input. Text over 1 MB goes without from the start. Those limits are
+  this repo's own.
+
+There's also a 20MB cap on the input string
 (measured before compression) on real MWB's sending side, separate from the
 1MB small/big-path threshold (measured on compressed bytes) — not enforced
 here since nothing this size fits the small path anyway.

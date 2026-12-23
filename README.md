@@ -104,8 +104,8 @@ type-checked only. See `daemon/PROTOCOL.md` for the details.
 ## macOS
 
 **Status: mouse + keyboard forwarding (including window dragging,
-double-click-to-zoom and held-key auto-repeat), clipboard sync (plain text,
-HTML-only copies, and images, both directions), Windows -> Mac file
+double-click-to-zoom and held-key auto-repeat), clipboard sync (plain text and
+images, both directions, formatted text not live-tested yet), Windows -> Mac file
 copy/paste, and lock-both-machines all working end-to-end, packaged as a
 proper autostarting `.app`, all live-tested against a real Windows PC.**
 
@@ -375,10 +375,15 @@ the tray icon's menu: the same two-headed arrow as the Mac's menu bar
 icon, black or white to suit the taskbar). How it works, and the protocol between the two, is
 in `daemon/PROTOCOL.md`'s companion section.
 
-**HTML-only copies**: some Windows copies (seen from a browser) arrive as
-HTML with no plain-text version. These are applied as HTML plus a
-tag-stripped plain-text alternative, so rich and plain paste targets both
-get something sensible.
+**Formatted text**: text keeps its formatting both ways. What's copied goes
+over as plain text with, if the app offered them, HTML and RTF next to it, as
+between two Windows PCs, and the app you paste in takes the one it likes
+best (its "Paste and Match Style" gives the plain text). Formatting that
+would take more than about 256 KB is left out, so a big copy can't hold up
+the mouse. Some Windows copies (seen from a browser) arrive as HTML only, and
+get a plain-text version made from it. Unit-tested, and against a macOS
+pasteboard of its own, but not yet live-tested against a real PC, except
+that HTML-only copies were with an earlier version.
 
 **Locking this machine** (in response to Windows' own lock-both-machines
 double-tap) works differently here than on Linux — macOS 26 removed the
@@ -586,7 +591,8 @@ cargo run -p mwb_mac_bridge
 
 ## Clipboard
 
-Plain text and images both sync both ways automatically — copy on Windows
+Text and images both sync both ways automatically (text with its
+formatting on the Mac, as plain text on Linux) — copy on Windows
 and it's applied to this machine's clipboard (via `wl-copy`), copy here and
 it's sent to Windows (detected with `wl-paste --watch`, or by polling
 `wl-paste` every 500ms if that can't run; both need `wl-clipboard`

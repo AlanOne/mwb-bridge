@@ -12,13 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use flate2::read::DeflateDecoder;
 use mwb_omarchy_bridge::wayland_input::WaylandInput;
 use mwb_protocol::channel::{Channel, Purpose, Role};
 use mwb_protocol::clipboard_sync::{too_old_to_send, Synced};
 use mwb_protocol::config::{self, Config};
 use mwb_protocol::file_uri::{parse_uri_list, percent_encode_path};
 use mwb_protocol::mwb_protocol::*;
+use mwb_protocol::rich_text::RichText;
 use rand::RngExt;
 
 // Same message-server port MWB uses on every machine (BASE_PORT + 1). We
@@ -208,28 +208,18 @@ enum ClipboardEvent {
     BigImage(PathBuf),
 }
 
-/// Windows -> Omarchy clipboard sync, small-path text only (real MWB's
-/// "big path", for clipboard payloads over ~1MB or files, uses an entirely
-/// separate socket/framing on port 15100 — not implemented here). Windows'
-/// side reverses the same recipe to send: build "TXT" + text (+ "RTF"/"HTM"
-/// + content) + SEP, UTF-16LE-encode, then raw-DEFLATE-compress (no zlib/
-/// gzip wrapper) before chunking into 48-byte pieces — see PROTOCOL.md.
-/// We only care about the "TXT" fragment; RTF/HTM (if present) are ignored.
+/// Puts text from Windows on the clipboard. Without its formatting:
+/// `wl-copy` offers one type at a time, and plain text can be pasted
+/// anywhere.
 fn apply_incoming_clipboard_text(compressed: &[u8], shared: &ClipboardShared) {
-    let mut inflated = Vec::new();
-    if let Err(e) = DeflateDecoder::new(compressed).read_to_end(&mut inflated) {
-        eprintln!("(clipboard: failed to inflate incoming text, ignoring: {e})");
-        return;
-    }
-    let utf16: Vec<u16> = inflated.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-    let decoded = String::from_utf16_lossy(&utf16);
-
-    let Some(text) = decoded.split(CLIPBOARD_SEP).find_map(|frag| frag.strip_prefix("TXT")) else {
-        eprintln!("(clipboard: no TXT fragment in incoming data, ignoring)");
-        return;
+    let text = match RichText::decode(compressed) {
+        Ok(rich) => rich.text,
+        Err(e) => {
+            eprintln!("(clipboard: ignoring text from Windows: {e})");
+            return;
+        }
     };
-
-    if shared.put_on_clipboard(Content::Text(text.to_string()), &[], text.as_bytes().to_vec()) {
+    if shared.put_on_clipboard(Content::Text(text.clone()), &[], text.as_bytes().to_vec()) {
         println!("(clipboard: applied {} chars from Windows)", text.chars().count());
     }
 }
@@ -690,7 +680,7 @@ fn run_session(
             }
             match latest.map(|c| c.event) {
                 Some(ClipboardEvent::Text(text)) => {
-                    let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &text);
+                    let packages = build_clipboard_text_packages(&mut next_clip_id, cfg.machine_id, &RichText::plain(text.as_str()).encode().payload);
                     channel.send_packages(&mut stream, magic_number, packages)?;
                     println!("[{role}] Sent clipboard text ({} chars) to peer.", text.chars().count());
                 }
