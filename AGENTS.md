@@ -23,6 +23,8 @@ PROTOCOL.md before touching any crypto, framing, handshake or keymap code.
   through a T3 task on its linked environment that runs `git pull` and
   `install.ps1 -InstallSdk` in its checkout (see below). Check each ends up
   running in the user's session and its log shows the bridge connecting.
+- **Batch outside code reviews.** Run one review per finished phase, not one
+  per feature or fix, and check small follow-up fixes yourself.
 - **Say what was live-tested.** Mark features as live-tested (with the date)
   only after trying them against a real Windows PC, and say "type-checked
   only" when that's all that happened.
