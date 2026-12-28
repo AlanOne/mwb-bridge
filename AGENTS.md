@@ -81,7 +81,7 @@ build -c Release` in that folder) and install it with
 It reads the security key from MWB's own `settings.json` (`SecurityKey`,
 stored in plain text), unless `%APPDATA%\MwbBridgeCompanion\config.json`
 sets one. AlanOnePC is reachable as the SSH host `alanonepc` (PowerShell
-shell); CHP-ALANJ has no SSH, only a T3 linked environment, with this repo
+shell); CHP-ALANJ is updated through its T3 linked environment, with this repo
 checked out at `C:\Users\Alan\Work\mwb-bridge` (install
 there with `install.ps1 -InstallSdk`: it has no machine-wide .NET 8, so the
 runtime gets bundled, and its NuGet config lists no sources, hence the
@@ -191,8 +191,31 @@ From `daemon/`:
   skips the unit tests. Extend it with every Linux change. It isn't
   Hyprland or a real PC, so say "tested in a container" for what it covers
   and "type-checked only" for the rest until tried on the Omarchy machine.
-  That one has no SSH, so Alan updates it (`git pull`, build, restart the
-  service).
+  That one has no SSH, so Alan updates it: `git pull --ff-only`, the `cargo
+  build` from the Linux setup above with `--locked`, restart the service,
+  then `omarchy restart shell` for the widget.
+
+## Lessons from debugging
+
+- **Don't trust PowerToys' toasts.** "Connected" and "Control switched to X"
+  show up even when nothing works. Look for real Mouse/Keyboard packets in
+  the bridge's log instead.
+- **Suspect Windows' settings before the protocol.** After a good handshake
+  with no input, check `MachineMatrixString` and `MachinePool` first.
+- **To debug keys on the Mac**, log modifiers and shortcuts to stderr for a
+  while, never plain typing. Stderr goes to `mwb-mac-bridge.err.log`.
+- **Check the test itself.** Cmd+Shift+3 saves a screenshot to a file, only
+  Cmd+Ctrl+Shift+3 copies it. A terminal can also swallow AltGr characters
+  (Ghostty's `macos-option-as-alt = true` does).
+- **To time a suspend on Linux**, read `journalctl -k`: `systemctl suspend`
+  returns before the machine sleeps.
+
+## Decisions
+
+- The bridge is feature complete (2026-09-29). Work on it for a reported bug
+  or a new request, and don't propose features unasked.
+- Clipboard items that password managers mark as private are still synced.
+  Skipping them was considered and dropped (2026-12-23).
 
 ## Linux gaps compared with macOS
 
