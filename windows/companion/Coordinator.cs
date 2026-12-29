@@ -68,7 +68,7 @@ sealed class Coordinator
         // parked cursor; stay above it so the drag reaches the catcher.
         _raise.Tick += (_, _) => { if (_catcher.Visible) Native.RaiseTopmost(_catcher.Handle, SystemInformation.VirtualScreen); };
         _source.Pressed += OnSourcePressed;
-        _parked.Done += () => _catcher.HideCursor(false);
+        _parked.PutBack += () => _catcher.HideCursor(false);
         _ = _catcher.Handle;
         _ = _source.Handle;
     }
@@ -92,8 +92,8 @@ sealed class Coordinator
         _bridgeActive = true;
         _release.Stop();
         // Unseen until it's back where it was: the catcher is under it.
+        _parked.Stop();
         _catcher.HideCursor(true);
-        _parked.Start();
         if (_catching) return;
         Log.Write($"[to-mac] The bridge's machine is active (left button {(Native.LeftButtonDown() ? "down" : "up")} as Windows reports it), watching for a drag.");
         _catching = true;
@@ -245,6 +245,15 @@ sealed class Coordinator
             _raise.Stop();
             _catcher.Hide();
         });
+    }
+
+    /// Where the cursor left Windows, right after an ACTIVE: it goes back
+    /// there from where PowerToys parked it.
+    public void OnLeftAt(LeftAtMsg left)
+    {
+        if (!_bridgeActive) return;
+        if (CursorSpot.LeftAt(left, SystemInformation.VirtualScreen) is Point spot) _parked.Start(spot);
+        else Log.Write($"[cursor] The bridge says the cursor left through the \"{left.Edge}\" edge, which this app doesn't know: leaving it parked.");
     }
 
     /// The cursor is the user's again, wherever it is.

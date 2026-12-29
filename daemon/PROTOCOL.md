@@ -952,25 +952,32 @@ before the Mac's drag has started. A replaced control connection (the Mac
 reconnected) doesn't reset anything when it ends, since the new one is
 live.
 
-**The parked cursor.** On `ACTIVE` the companion also puts the cursor back
-where it left Windows (`ParkedCursor.cs`). MWB's mouse hook sends how far
-each move is from the cursor's last known position (`Common.LastPos`) and
-swallows the move, so moving the cursor from outside would go to the other
-machine as one huge move. But after each package it sends, it re-reads the
-cursor into `LastPos` (`Event.MouseEvent`, "Mouse cursor has moved
-unexpectedly"). So the companion calls `SetCursorPos` inside a low-level
-mouse hook of its own, just before passing a real move on: a newer hook
-runs first, the move it passes on was still measured from the parked
-position, and `LastPos` then picks up the new one. Deltas stay exact even with the cursor
-right on an edge, since the hook gets positions past it. It waits for 400ms
-and the third move, because MWB parks the cursor again on the first move after a
-switch and may click there to take the focus, then removes the hook. The
-position comes from Windows' own mouse history (`GetMouseMovePointsEx`, 64
-points), read as soon as `ACTIVE` arrives: a real mouse's swallowed moves
-are in it too, each as the parked position plus that one move (live-found
-2026-12-29; injected ones aren't), so they soon push the crossing out, and
-everything within 200 pixels of the parked position is skipped. Until the
-cursor is back the catcher shows none. (Tested 2026-12-29 on a
+**The parked cursor.** The companion also puts the cursor back where it
+left Windows (`ParkedCursor.cs`). MWB's mouse hook sends how far each move
+is from the cursor's last known position (`Common.LastPos`) and swallows
+the move, so moving the cursor from outside would go to the other machine
+as one huge move. But after each package it sends, it re-reads the cursor
+into `LastPos` (`Event.MouseEvent`, "Mouse cursor has moved unexpectedly").
+So the companion calls `SetCursorPos` inside a low-level mouse hook of its
+own, just before passing a real move on: a newer hook runs first, the move
+it passes on was still measured from the parked position, and `LastPos`
+then picks up the new one. Deltas stay exact even with the cursor right on
+an edge, since the hook gets positions past it. It waits 400ms first,
+because MWB may click at the parked position after a switch, to take the
+focus, and removes the hook once the cursor is moved. Until then the
+catcher hides the cursor.
+
+Where it left comes from the Mac: the first `Mouse` package after a switch
+over an edge is absolute (also in relative mode) and at the facing edge,
+the same share of the way along it as on Windows' whole desktop
+(`MachineStuff.MoveLeft` and friends). The Mac sends it as `LEFT_AT` (9,
+`{"edge", "along"}`, version 5): the edge of Windows' desktop, and 0 to 1
+along it from the top or left. It sends none after a hotkey switch (that
+package is mid-screen) or when the cursor came in over a `neighbors` edge,
+and the cursor stays parked then. Windows' own mouse history
+(`GetMouseMovePointsEx`) can't tell: with a real mouse it holds the
+swallowed moves too, and usually not the parked position, which it has to
+be asked by (live-found 2026-12-29). (The hook was tested 2026-12-29 on a
 real PC against a copy of MWB's hook logic, not yet with MWB itself.)
 
 **Mac -> Windows.** On `HideMouse` with the left button held and a file

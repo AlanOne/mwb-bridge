@@ -32,7 +32,8 @@ pub const COMPANION_PORT: u16 = 15102;
 /// always `/`), so folders carry across; an older receiver flattens them.
 /// 4: `CANCEL` goes both ways and stops a transfer (an older peer ignores
 /// it, and only sees its data connection close).
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: `LEFT_AT` (an older companion ignores it).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// First frame on every connection.
 pub const HELLO: u32 = 1;
@@ -56,6 +57,10 @@ pub const CANCEL: u32 = 7;
 /// Files copied on this machine: put them on Windows' clipboard once they
 /// arrive. `Offer` payload; the bytes follow over a `put` data connection.
 pub const CLIPBOARD_TO_WINDOWS: u32 = 8;
+/// After an `ACTIVE`: where the cursor left Windows' desktop to come here
+/// (`LeftAt` payload), so the companion can put it back there rather than
+/// where PowerToys parks it. Not sent when it didn't cross an edge.
+pub const LEFT_AT: u32 = 9;
 // Control connection, companion -> bridge.
 /// Files dragged on Windows went to this machine. `Offer` payload; fetch
 /// the bytes over a `get` data connection.
@@ -143,6 +148,14 @@ pub struct Inactive {
     /// was taken.
     #[serde(default)]
     pub let_go: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LeftAt {
+    /// The edge of Windows' whole desktop: "left", "right", "top", "bottom".
+    pub edge: String,
+    /// How far along that edge, 0..=1, from the top or the left.
+    pub along: f64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -775,13 +788,14 @@ mod tests {
     fn the_wire_format_is_what_the_csharp_side_expects() {
         // Hello's optional fields are left out, not sent as null.
         let json = serde_json::to_string(&Hello::data("mac", "get", 3)).unwrap();
-        assert_eq!(json, r#"{"role":"data","name":"mac","op":"get","id":3,"version":4}"#);
+        assert_eq!(json, r#"{"role":"data","name":"mac","op":"get","id":3,"version":5}"#);
         let json = serde_json::to_string(&Hello::control("mac")).unwrap();
-        assert_eq!(json, r#"{"role":"control","name":"mac","version":4}"#);
+        assert_eq!(json, r#"{"role":"control","name":"mac","version":5}"#);
         assert_eq!(
             serde_json::to_string(&Inactive { drag_over: true, button_held: false, let_go: false }).unwrap(),
             r#"{"drag_over":true,"button_held":false,"let_go":false}"#
         );
+        assert_eq!(serde_json::to_string(&LeftAt { edge: "left".into(), along: 0.5 }).unwrap(), r#"{"edge":"left","along":0.5}"#);
         // A hello from before versions existed still parses.
         let old: Hello = serde_json::from_str(r#"{"role":"control","name":"mac"}"#).unwrap();
         assert_eq!(old.version, 0);

@@ -181,6 +181,10 @@ sealed class Server
                     case Frames.Active:
                         _coordinator.Post(_coordinator.OnActive);
                         break;
+                    case Frames.LeftAt:
+                        var left = FrameConnection.Parse<LeftAtMsg>(body);
+                        _coordinator.Post(() => _coordinator.OnLeftAt(left));
+                        break;
                     case Frames.Inactive:
                         var inactive = FrameConnection.Parse<InactiveMsg>(body);
                         _coordinator.Post(() => _coordinator.OnInactive(inactive, hello.Version));

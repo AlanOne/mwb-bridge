@@ -10,7 +10,7 @@
   <ItemGroup>
     <Compile Include="../companion/Protocol.cs" />
     <Compile Include="../companion/Log.cs" />
-    <Compile Include="../companion/CursorHistory.cs" />
+    <Compile Include="../companion/CursorSpot.cs" />
     <Compile Include="../companion/Names.cs" />
     <Compile Include="../companion/SetupCheck.cs" />
     <Compile Include="../companion/Transfers.cs" />

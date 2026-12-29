@@ -243,7 +243,8 @@ Most work since early November 2026 went into the macOS build. On Linux:
   a copy or drag didn't get through.
 - **The Windows cursor stays parked** at the top middle of the primary
   screen while Linux has control. The companion only puts it back where it
-  left on the control connection's `ACTIVE`, which just the Mac sends.
+  left when told where (`LEFT_AT` on the control connection), which just
+  the Mac does.
 - **No Disconnect.** The Mac's menu can keep the bridge off Windows until
   Connect. On Linux, stop the service instead, which hands control back too.
 

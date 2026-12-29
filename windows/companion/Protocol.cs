@@ -14,8 +14,8 @@ static class Frames
 {
     /// Same as the bridge's `PROTOCOL_VERSION`: 2 has `Inactive.DragOver`,
     /// 3 offers folders as relative file names ("folder/sub/a.txt").
-    /// 4: Cancel goes both ways and stops a transfer.
-    public const uint Version = 4;
+    /// 4: Cancel goes both ways and stops a transfer. 5: LeftAt.
+    public const uint Version = 5;
 
     public const uint Hello = 1;
     public const uint Active = 2;
@@ -25,6 +25,7 @@ static class Frames
     public const uint ClipboardToMac = 6;
     public const uint Cancel = 7;
     public const uint ClipboardToWindows = 8;
+    public const uint LeftAt = 9;
     public const uint FileHeader = 10;
     public const uint FileChunk = 11;
     public const uint FileEnd = 12;
@@ -59,6 +60,10 @@ record InactiveMsg(bool DragOver = false, bool? ButtonHeld = null, bool LetGo = 
     /// bridge's version means it. Otherwise it was let go over there.
     public bool DragCameBack(uint version) => version >= 2 ? DragOver || !LetGo : ButtonHeld == true;
 }
+/// Where the cursor left Windows for the bridge's machine: which edge of
+/// the desktop ("left", "right", "top", "bottom"), and how far along it
+/// (0..1, from the top or the left).
+record LeftAtMsg(string Edge, double Along);
 record CancelMsg(ulong Id);
 record FileHeaderMsg(uint Index, string Name, ulong Size);
 

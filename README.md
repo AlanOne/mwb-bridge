@@ -297,7 +297,8 @@ saves a drop to `Desktop\MouseWithoutBorders\`. With it:
   leave it alone. The companion puts it back at the edge it crossed, about
   half a second after the switch and once the mouse moves (tested on a real
   PC against a stand-in for PowerToys' mouse hook 2026-12-29, not yet
-  live-tested with PowerToys itself). Not while a Linux machine has control.
+  live-tested with PowerToys itself). It stays parked after a hotkey
+  switch, and while a Linux machine has control.
 - No size limit per file.
 - **Folders of many small files** are written without flushing each file
   to disk, on both sides: 1,000 files of 8 KB took 4.8 seconds to save on

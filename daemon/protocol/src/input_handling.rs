@@ -76,12 +76,32 @@ impl ScreenEdge {
             _ => None,
         }
     }
+
+    /// The side this one meets on the machine next to it.
+    fn facing(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    /// As in config.json and the companion's messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
 }
 
 /// A relative move that tried to carry the cursor past a screen edge.
 /// `along` is the cursor's position along that edge, 0..=1 (top-to-bottom for
 /// Left/Right, left-to-right for Top/Bottom).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeExit {
     pub edge: ScreenEdge,
     pub along: f64,
@@ -152,6 +172,37 @@ impl MouseState {
         x <= ENTRY_EDGE_MARGIN || x >= 65535 - ENTRY_EDGE_MARGIN || y <= ENTRY_EDGE_MARGIN || y >= 65535 - ENTRY_EDGE_MARGIN
     }
 
+    /// Where on this machine's edge an absolute move to (`x`, `y`), raw from
+    /// the package, comes in; `None` if it's not at an edge.
+    fn entry(x: u32, y: u32) -> Option<EdgeExit> {
+        let (x, y) = ((x as i32).clamp(0, 65535) as u32, (y as i32).clamp(0, 65535) as u32);
+        let (edge, along) = if x <= ENTRY_EDGE_MARGIN {
+            (ScreenEdge::Left, y)
+        } else if x >= 65535 - ENTRY_EDGE_MARGIN {
+            (ScreenEdge::Right, y)
+        } else if y <= ENTRY_EDGE_MARGIN {
+            (ScreenEdge::Top, x)
+        } else if y >= 65535 - ENTRY_EDGE_MARGIN {
+            (ScreenEdge::Bottom, x)
+        } else {
+            return None;
+        };
+        Some(EdgeExit { edge, along: f64::from(along) / 65535.0 })
+    }
+
+    /// Where Windows' cursor left its desktop, from the first absolute move
+    /// after control came here: Windows maps the point it left at along the
+    /// edge to the same point on the facing edge here. `None` after a hotkey
+    /// switch, which starts mid-screen, or when a neighbour's edge says the
+    /// cursor came from that machine, not from Windows.
+    pub fn left_windows_at(&self, x: u32, y: u32) -> Option<EdgeExit> {
+        let entry = Self::entry(x, y)?;
+        if self.neighbors.iter().any(|(e, _)| *e == entry.edge) {
+            return None;
+        }
+        Some(EdgeExit { edge: entry.edge.facing(), along: entry.along })
+    }
+
     /// An absolute move arriving as the entry point of a switch (any absolute
     /// move once relative mode is in use, or the first move after a pause),
     /// close enough to an edge to say which side Windows is on.
@@ -159,17 +210,7 @@ impl MouseState {
         if !(self.relative_seen || after_pause) {
             return;
         }
-        let edge = if x <= ENTRY_EDGE_MARGIN {
-            Some(ScreenEdge::Left)
-        } else if x >= 65535 - ENTRY_EDGE_MARGIN {
-            Some(ScreenEdge::Right)
-        } else if y <= ENTRY_EDGE_MARGIN {
-            Some(ScreenEdge::Top)
-        } else if y >= 65535 - ENTRY_EDGE_MARGIN {
-            Some(ScreenEdge::Bottom)
-        } else {
-            None
-        };
+        let edge = Self::entry(x, y).map(|e| e.edge);
         if edge.is_some() && edge != self.learned_edge {
             self.learned_edge = edge;
             println!("[mouse] Windows is on the {:?} side (learned from where the cursor entered).", edge.unwrap());
@@ -587,6 +628,18 @@ mod relative_mode_tests {
         sink.exit = Some(EdgeExit { edge: ScreenEdge::Left, along: 0.5 });
         st.last_switch_back = None;
         assert_eq!(handle_mouse(&mut sink, &mut st, rel(-9), rel(0), 0, WM_MOUSEMOVE, 1.0), None);
+    }
+
+    #[test]
+    fn the_entry_point_says_where_the_cursor_left_windows() {
+        let st = MouseState::new(None, vec![(ScreenEdge::Left, 5)]);
+        // In at the right edge here: it left through Windows' left edge.
+        assert_eq!(st.left_windows_at(65500, 65535), Some(EdgeExit { edge: ScreenEdge::Left, along: 1.0 }));
+        // Rounding can put the point just past an edge (a negative i32).
+        assert_eq!(st.left_windows_at(65500, (-3i32) as u32), Some(EdgeExit { edge: ScreenEdge::Left, along: 0.0 }));
+        assert_eq!(st.left_windows_at(0, 30000), None, "from the neighbour on the left, not from Windows");
+        assert_eq!(st.left_windows_at(32767, 32767), None, "a hotkey switch");
+        assert_eq!(st.left_windows_at(65535, 0).unwrap().edge.name(), "left");
     }
 
     #[test]

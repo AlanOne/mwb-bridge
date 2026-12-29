@@ -18,6 +18,7 @@ use mwb_protocol::big_path::with_port;
 use mwb_protocol::companion::{self as proto, FrameWriter, Hello, Offer};
 use mwb_protocol::companion_files::{self, name_list, next_offer_id};
 use mwb_protocol::config::Config;
+use mwb_protocol::input_handling::EdgeExit;
 use serde::Serialize;
 
 pub struct Link {
@@ -228,6 +229,12 @@ impl Link {
         let mut writer = self.writer.lock().unwrap();
         self.active.store(true, Ordering::SeqCst);
         self.write_frame(&mut writer, proto::ACTIVE, &[]);
+    }
+
+    /// Where the cursor left Windows when control came to this Mac.
+    pub fn tell_left_at(&self, left: EdgeExit) {
+        let left = proto::LeftAt { edge: left.edge.name().into(), along: left.along };
+        self.send_frame(proto::LEFT_AT, &serde_json::to_vec(&left).unwrap_or_default());
     }
 
     /// Control left this Mac.

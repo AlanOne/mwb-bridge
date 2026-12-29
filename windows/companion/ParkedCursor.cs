@@ -29,15 +29,6 @@ sealed class ParkedCursor
         public IntPtr ExtraInfo;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    struct MOUSEMOVEPOINT
-    {
-        public int X;
-        public int Y;
-        public uint Time;
-        public IntPtr ExtraInfo;
-    }
-
     delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -55,48 +46,47 @@ sealed class ParkedCursor
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool SetCursorPos(int x, int y);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    static extern int GetMouseMovePointsEx(uint size, ref MOUSEMOVEPOINT from, [Out] MOUSEMOVEPOINT[] points, int count, uint resolution);
-
-    // PowerToys settles in first: it parks the cursor again on the first
-    // move after a switch, and may click there to take the focus.
+    // PowerToys settles in first: right after a switch it may click where
+    // it parked the cursor, to take the focus, which moves it there again.
     static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(400);
-    const int MovesFirst = 2;
 
     readonly HookProc _proc; // kept alive for Windows
+    readonly System.Windows.Forms.Timer _check = new() { Interval = 500 };
     IntPtr _hook;
     DateTime _since;
-    int _moves;
-    Point? _before; // where the cursor was when control left
+    Point _spot;
 
-    /// The cursor is back where it was, or can't be put back.
-    public event Action? Done;
+    /// The cursor is back (or can't be put back), so it may show again.
+    public event Action? PutBack;
 
-    public ParkedCursor() => _proc = OnMouse;
+    public ParkedCursor()
+    {
+        _proc = OnMouse;
+        _check.Tick += (_, _) =>
+        {
+            _check.Stop();
+            if (Cursor.Position != _spot) Log.Write($"[cursor] It didn't stay at {_spot}: it's at {Cursor.Position} now.");
+        };
+    }
 
-    /// Control went to the bridge's machine. The hook only stays until the
-    /// cursor is moved, since every mouse move waits for it.
-    public void Start()
+    /// Puts the cursor at `spot` once PowerToys has settled in and the mouse
+    /// moves. The hook only stays until then, since every move waits for it.
+    public void Start(Point spot)
     {
         Stop();
+        _spot = spot;
         _since = DateTime.UtcNow;
-        _moves = 0;
-        // Now: every move from here on pushes it further out of the history.
-        var history = History(Cursor.Position).ToArray();
-        _before = CursorHistory.BeforeParking(history, PrimaryScreen, SystemInformation.VirtualScreen);
-        if (_before == null)
-        {
-            Log.Write($"[cursor] Windows doesn't say where the cursor was before it was parked, leaving it there (its last positions: {string.Join(" ", history.Take(8).Select(p => $"{p.X},{p.Y}"))}).");
-            Done?.Invoke();
-            return;
-        }
         _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(null), 0);
-        if (_hook != IntPtr.Zero) return;
-        Log.Write($"[cursor] Couldn't watch the mouse to put the cursor back: {Marshal.GetLastWin32Error()}");
-        Done?.Invoke();
+        if (_hook == IntPtr.Zero) Log.Write($"[cursor] Couldn't watch the mouse to put the cursor back: {Marshal.GetLastWin32Error()}");
     }
 
     public void Stop()
+    {
+        _check.Stop();
+        Unhook();
+    }
+
+    void Unhook()
     {
         if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
         _hook = IntPtr.Zero;
@@ -104,43 +94,28 @@ sealed class ParkedCursor
 
     IntPtr OnMouse(int code, IntPtr wParam, IntPtr lParam)
     {
-        var done = false;
         // Only a real move: PowerToys passes injected ones over (its own
         // included) without looking at the cursor.
-        if (code >= 0 && _hook != IntPtr.Zero && wParam == WM_MOUSEMOVE
+        var moved = code >= 0 && _hook != IntPtr.Zero && wParam == WM_MOUSEMOVE
             && (Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam).Flags & LLMHF_INJECTED) == 0
-            && ++_moves > MovesFirst && DateTime.UtcNow - _since >= Settle)
-        {
-            PutBack();
-            done = true;
-        }
+            && DateTime.UtcNow - _since >= Settle && Move();
         var result = CallNextHookEx(_hook, code, wParam, lParam);
-        if (done)
+        if (moved)
         {
-            Stop();
-            Done?.Invoke();
+            Unhook();
+            _check.Start();
+            PutBack?.Invoke();
         }
         return result;
     }
 
-    static Rectangle PrimaryScreen => new(Point.Empty, SystemInformation.PrimaryMonitorSize);
-
-    void PutBack()
+    bool Move()
     {
         var parked = Cursor.Position;
         // Not where PowerToys leaves it: Windows may have control again.
-        if (_before is not Point before || !CursorHistory.IsParked(parked, PrimaryScreen)) return;
-        if (SetCursorPos(before.X, before.Y)) Log.Write($"[cursor] Put the cursor back at {before}, from {parked}.");
-        else Log.Write($"[cursor] Couldn't put the cursor back at {before}: {Marshal.GetLastWin32Error()}");
-    }
-
-    /// The cursor's last positions, newest first. `now`, where it is, only
-    /// has to be one of them for Windows to answer.
-    static IEnumerable<Point> History(Point now)
-    {
-        var from = new MOUSEMOVEPOINT { X = now.X & 0xFFFF, Y = now.Y & 0xFFFF };
-        var points = new MOUSEMOVEPOINT[64]; // all Windows keeps
-        var count = GetMouseMovePointsEx((uint)Marshal.SizeOf<MOUSEMOVEPOINT>(), ref from, points, points.Length, 1 /* GMMP_USE_DISPLAY_POINTS */);
-        return points.Take(Math.Max(count, 0)).Select(p => CursorHistory.Unpack(p.X, p.Y));
+        if (!CursorSpot.IsParked(parked, new Rectangle(Point.Empty, SystemInformation.PrimaryMonitorSize))) return false;
+        if (SetCursorPos(_spot.X, _spot.Y)) Log.Write($"[cursor] Put the cursor back at {_spot}, from {parked}.");
+        else Log.Write($"[cursor] Couldn't put the cursor back at {_spot}: {Marshal.GetLastWin32Error()}");
+        return true;
     }
 }

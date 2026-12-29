@@ -301,6 +301,9 @@ fn run_session(
     // HideMouse): a companion drag offer arriving after control left is
     // ignored.
     let mut active_here = false;
+    // Control just came here, and the first mouse package, which says where
+    // the cursor comes in, hasn't yet.
+    let mut entering = false;
     // The machine whose input this Mac is getting (from its mouse packages
     // and MachineSwitched), until HideMouse: who to hand control back to
     // on Disconnect or Quit.
@@ -547,6 +550,12 @@ fn run_session(
                 let flags = unpack_u32_le(&full, 28);
                 if controller.replace(src_id).is_none() && is_client {
                     notify::crossed(&notify::FROM_WINDOWS, clipboard::latest_arrival());
+                }
+                if std::mem::take(&mut entering)
+                    && mwb_protocol::net::is_absolute_move(&full)
+                    && let (Some(left), Some(link)) = (mouse_state.left_windows_at(x, y), companion::link())
+                {
+                    link.tell_left_at(left);
                 }
                 if let Some(cg) = cg.as_deref_mut() {
                     lag.arrived(stream);
@@ -800,6 +809,7 @@ fn run_session(
                     && let Some(link) = companion::link()
                 {
                     link.tell_active();
+                    entering = true;
                 }
             }
             PACKAGE_TYPE_AWAKE => {
