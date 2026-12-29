@@ -56,6 +56,11 @@ sealed class ParkedCursor
 
     readonly HookProc _proc; // kept alive for Windows
     readonly System.Windows.Forms.Timer _check = new() { Interval = 2500 };
+    // Moved in the middle of a real mouse's move that PowerToys swallows, the
+    // cursor can still be drawn where it was (seen 2026-12-29, while Windows
+    // said it was at its new place). Moving it a pixel and back outside of
+    // one has it drawn again.
+    readonly System.Windows.Forms.Timer _redraw = new() { Interval = 200 };
     IntPtr _hook;
     DateTime _since;
     Point _spot;
@@ -74,6 +79,13 @@ sealed class ParkedCursor
     public ParkedCursor()
     {
         _proc = OnMouse;
+        _redraw.Tick += (_, _) =>
+        {
+            _redraw.Stop();
+            if (Cursor.Position != _spot) return;
+            SetCursorPos(_spot.X + (_spot.X > 0 ? -1 : 1), _spot.Y);
+            SetCursorPos(_spot.X, _spot.Y);
+        };
         _check.Tick += (_, _) =>
         {
             _check.Stop();
@@ -99,6 +111,7 @@ sealed class ParkedCursor
     public void Stop()
     {
         _check.Stop();
+        _redraw.Stop();
         Unhook();
     }
 
@@ -139,6 +152,7 @@ sealed class ParkedCursor
         if (moved)
         {
             _check.Start();
+            _redraw.Start();
             PutBack?.Invoke();
         }
         return result;

@@ -967,7 +967,10 @@ handling is still measured from the parked position, though, which MWB
 would send as a jump across the screen (live-found 2026-12-29: it pushed
 the Mac's cursor off the edge and back to Windows about half the time). So
 the hook drops those, and goes once five moves in a row were measured from
-the new position. It waits 400ms before moving the cursor, because MWB may
+the new position. With a real mouse the cursor can also still be drawn at
+the parked position while Windows says it's at the new one, so 200ms later
+it's moved a pixel and back, outside the hook (whether that has it drawn
+again isn't live-tested yet). It waits 400ms before moving the cursor, because MWB may
 click at the parked position after a switch, to take the focus. Until then
 the catcher hides the cursor.
 
