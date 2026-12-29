@@ -155,4 +155,17 @@ Check(SetupCheck.Problem(Props("{\"MachineMatrixString\":[\"alan-mac\",\"WINPC\"
 Check(SetupCheck.Problem(Props("{\"MachineMatrixString\":[\"alan-mac\",\"WINPC\",\"\",\"\"],\"MachinePool\":{\"value\":\"WINPC:1,alan-mac:NONE,:,:\"}}"), "alan-mac")!.Contains("valid ID"), "a pool entry without a usable ID is reported");
 Check(SetupCheck.Problem(Props("{\"MachineMatrixString\":[\"alan-mac\",\"WINPC\",\"\",\"\"],\"MachinePool\":{\"value\":\"WINPC:1,:,:,:,alan-mac:2\"}}"), "alan-mac") != null, "only the first four pool slots count");
 
+// Where PowerToys parks the cursor, and where it was before (see ParkedCursor.cs).
+var primary = new System.Drawing.Rectangle(0, 0, 2560, 1440);
+var desktop = new System.Drawing.Rectangle(-1920, 0, 4480, 1440);
+System.Drawing.Point At(int x, int y) => new(x, y);
+Check(CursorHistory.IsParked(At(1280, 4), primary) && CursorHistory.IsParked(At(1279, 4), primary) && CursorHistory.IsParked(At(1280, 720), primary), "the top middle and the center of the primary screen are where PowerToys parks the cursor");
+Check(!CursorHistory.IsParked(At(0, 4), primary) && !CursorHistory.IsParked(At(1280, 40), primary), "anywhere else isn't");
+Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(0, 500), At(6, 500) }, primary, desktop) == At(0, 500), "the cursor was at the last point before it was parked");
+Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(-5, 500), At(1280, 4), At(1279, 4), At(9, 9) }, primary, primary) == At(0, 500), "a point past the edge counts as on it, and parking twice is skipped");
+Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(2600, 1500) }, primary, desktop) == At(2559, 1439), "the right and bottom edges are the last pixel");
+Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(-1920, 700) }, primary, desktop) == At(-1920, 700), "a screen left of the primary one has negative positions");
+Check(CursorHistory.BeforeParking(new[] { At(1280, 4) }, primary, desktop) == null && CursorHistory.BeforeParking(Array.Empty<System.Drawing.Point>(), primary, desktop) == null, "no known position leaves the cursor parked");
+Check(CursorHistory.Unpack(0xFFFF, 0x01F4) == At(-1, 500), "the history's 16-bit positions can be negative");
+
 return failures == 0 ? 0 : 1;

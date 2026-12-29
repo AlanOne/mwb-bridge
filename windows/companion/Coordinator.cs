@@ -11,6 +11,7 @@ sealed class Coordinator
     readonly CatcherWindow _catcher = new();
     readonly SourceWindow _source = new();
     readonly ReleaseWatch _release = new();
+    readonly ParkedCursor _parked = new();
     readonly System.Windows.Forms.Timer _raise = new() { Interval = 100 };
 
     public Func<uint, object, bool>? SendToBridge { get; set; }
@@ -67,6 +68,7 @@ sealed class Coordinator
         // parked cursor; stay above it so the drag reaches the catcher.
         _raise.Tick += (_, _) => { if (_catcher.Visible) Native.RaiseTopmost(_catcher.Handle, SystemInformation.VirtualScreen); };
         _source.Pressed += OnSourcePressed;
+        _parked.Done += () => _catcher.HideCursor(false);
         _ = _catcher.Handle;
         _ = _source.Handle;
     }
@@ -82,12 +84,16 @@ sealed class Coordinator
     /// dragged across, catch it. Windows' own idea of the left button
     /// can't decide that: live, it reported the button up during every
     /// drag that crossed, so the catcher goes up on every switch and simply
-    /// stands down again if no drag arrives. While the other machine has
-    /// control the Windows cursor is parked and hidden, so it's unseen.
+    /// stands down again if no drag arrives. It's nearly transparent, so
+    /// only the cursor over it would show, and that one is put back where
+    /// it left (see ParkedCursor).
     public void OnActive()
     {
         _bridgeActive = true;
         _release.Stop();
+        // Unseen until it's back where it was: the catcher is under it.
+        _catcher.HideCursor(true);
+        _parked.Start();
         if (_catching) return;
         Log.Write($"[to-mac] The bridge's machine is active (left button {(Native.LeftButtonDown() ? "down" : "up")} as Windows reports it), watching for a drag.");
         _catching = true;
@@ -175,6 +181,7 @@ sealed class Coordinator
     public void OnInactive(InactiveMsg inactive, uint version)
     {
         _bridgeActive = false;
+        LeaveCursor();
         // Something may be on its way here in a drag: its offer comes once
         // the Mac has listed its files, and the button may be let go before.
         if (inactive.ButtonHeld == true && !Native.LeftButtonDown()) _release.Start();
@@ -238,6 +245,13 @@ sealed class Coordinator
             _raise.Stop();
             _catcher.Hide();
         });
+    }
+
+    /// The cursor is the user's again, wherever it is.
+    void LeaveCursor()
+    {
+        _parked.Stop();
+        _catcher.HideCursor(false);
     }
 
     /// Injects a release of the left button.
@@ -618,6 +632,8 @@ sealed class Coordinator
 
     public void OnBridgeDisconnected()
     {
+        // Before anything below waits for the parked cursor to move.
+        LeaveCursor();
         // A drag caught here is still going on Windows, but releasing it
         // now isn't safe: no INACTIVE came, so the other machine may still
         // have control, and an injected release would be forwarded there.

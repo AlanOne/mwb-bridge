@@ -291,6 +291,13 @@ saves a drop to `Desktop\MouseWithoutBorders\`. With it:
   files copied in Explorer land on the Mac's clipboard, and
   files copied in Finder on Windows' clipboard, all of them, as soon as
   they've arrived. PowerToys only sends one file per copy, up to 100MB.
+- **The Windows cursor stays where it left** while the Mac has control.
+  PowerToys parks it at the top middle of the primary screen (or the center
+  of it, with "Hide mouse at the screen's edge" off) and has no setting to
+  leave it alone. The companion puts it back at the edge it crossed, about
+  half a second after the switch and once the mouse moves (tested on a real
+  PC against a stand-in for PowerToys' mouse hook 2026-12-29, not yet
+  live-tested with PowerToys itself). Not while a Linux machine has control.
 - No size limit per file.
 - **Folders of many small files** are written without flushing each file
   to disk, on both sides: 1,000 files of 8 KB took 4.8 seconds to save on
@@ -768,7 +775,11 @@ the many other properties already in the file:
 
 `MachineMatrixString` position encodes physical left/right layout for
 edge-crossing — put your machine on whichever side matches your actual
-desk setup. If Windows can't resolve this machine's name for
+desk setup. If the PC's outer edge also leads to another machine, turn off
+**Wrap mouse** in PowerToys' Mouse Without Borders settings (`WrapMouse`):
+it joins the two ends of the layout. Get the order right first, since with
+wrapping on, a machine listed on the wrong side can still be reached. If
+Windows can't resolve this machine's name for
 edge-crossing routing (a "cannot resolve IP address" toast), add either
 an IP Mapping entry in PowerToys' own settings UI or a hosts-file entry
 (`C:\Windows\System32\drivers\etc\hosts`) — neither was needed on the

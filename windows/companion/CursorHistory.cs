@@ -1,0 +1,35 @@
+using System.Drawing;
+
+namespace MwbBridgeCompanion;
+
+/// Works out where the cursor was before Mouse Without Borders parked it
+/// (see ParkedCursor). No Windows dependencies, so the tests can check it on
+/// any OS.
+static class CursorHistory
+{
+    /// Whether `p` is where PowerToys parks the cursor while another machine
+    /// has control (`Common.HideMouseCursor`): the middle of the primary
+    /// screen, 4 pixels down with "hide mouse at screen edge" on, else
+    /// halfway down. Its own injected moves there can be off by a pixel.
+    public static bool IsParked(Point p, Rectangle primary) =>
+        Near(p.X, primary.Left + primary.Width / 2) && (Near(p.Y, 4) || Near(p.Y, primary.Top + primary.Height / 2));
+
+    static bool Near(int a, int b) => Math.Abs(a - b) <= 2;
+
+    /// The latest of the cursor's positions (newest first) that isn't the
+    /// parked one, kept on the desktop: a move that ran into an edge can be
+    /// recorded past it. Null if there's none.
+    public static Point? BeforeParking(IEnumerable<Point> newestFirst, Rectangle primary, Rectangle desktop)
+    {
+        foreach (var p in newestFirst)
+        {
+            if (IsParked(p, primary)) continue;
+            return new Point(Math.Clamp(p.X, desktop.Left, desktop.Right - 1), Math.Clamp(p.Y, desktop.Top, desktop.Bottom - 1));
+        }
+        return null;
+    }
+
+    /// Windows' mouse history holds the low 16 bits of each coordinate,
+    /// which are negative on a screen left of or above the primary one.
+    public static Point Unpack(int x, int y) => new(unchecked((short)x), unchecked((short)y));
+}

@@ -899,8 +899,8 @@ the button up while a drag was crossing, though the drag's own key state,
 handed to the catcher on `DragEnter`, had it down. So it puts the catcher up
 on every switch and stands down after 1.5s if no drag arrives.) MWB
 parks the Windows cursor (`Common.HideMouseCursor`: the primary screen's
-centre, or y=4 with HideMouse on) and the Windows drag keeps hovering
-there. The companion covers the whole desktop with a nearly transparent
+centre, or y=4 with HideMouse on), the companion moves it back (see
+**The parked cursor** below), and the Windows drag keeps hovering there. The companion covers the whole desktop with a nearly transparent
 topmost window (fully transparent ones let drags fall through), re-raised
 every 100ms to stay above MWB's own small window at the cursor; OLE's
 periodic `DragOver` makes the drag enter it, which hands over every file
@@ -951,6 +951,24 @@ then (a drag that started on the Mac), and a quick bounce can come back
 before the Mac's drag has started. A replaced control connection (the Mac
 reconnected) doesn't reset anything when it ends, since the new one is
 live.
+
+**The parked cursor.** On `ACTIVE` the companion also puts the cursor back
+where it left Windows (`ParkedCursor.cs`). MWB's mouse hook sends how far
+each move is from the cursor's last known position (`Common.LastPos`) and
+swallows the move, so moving the cursor from outside would go to the other
+machine as one huge move. But after each package it sends, it re-reads the
+cursor into `LastPos` (`Event.MouseEvent`, "Mouse cursor has moved
+unexpectedly"). So the companion calls `SetCursorPos` inside a low-level
+mouse hook of its own, just before passing a real move on: a newer hook
+runs first, the move it passes on was still measured from the parked
+position, and `LastPos` then picks up the new one. Deltas stay exact even with the cursor
+right on an edge, since the hook gets positions past it. It waits for 400ms
+and the third move, because MWB parks the cursor again on the first move after a
+switch and may click there to take the focus, then removes the hook. The
+position comes from Windows' own mouse history (`GetMouseMovePointsEx`),
+which doesn't include swallowed moves: the newest point that isn't the
+parked one. Until then the catcher shows no cursor. (Tested 2026-12-29 on a
+real PC against a copy of MWB's hook logic, not yet with MWB itself.)
 
 **Mac -> Windows.** On `HideMouse` with the left button held and a file
 drag on the drag pasteboard, the Mac sends `INACTIVE`, cancels its drag

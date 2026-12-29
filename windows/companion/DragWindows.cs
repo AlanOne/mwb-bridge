@@ -48,6 +48,11 @@ sealed class CatcherWindow : GhostWindow
     public event Action<int>? DragEntered;
     public event Action? Dropped;
 
+    readonly Cursor _noCursor = Native.EmptyCursor();
+
+    /// Whether the cursor shows while it's over this window.
+    public void HideCursor(bool hide) => Cursor = hide ? _noCursor : Cursors.Default;
+
     public CatcherWindow()
     {
         AllowDrop = true;

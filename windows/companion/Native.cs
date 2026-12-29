@@ -106,6 +106,18 @@ static class Native
         }
     }
 
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr CreateCursor(IntPtr instance, int xHotSpot, int yHotSpot, int width, int height, byte[] andMask, byte[] xorMask);
+
+    /// A cursor that shows nothing.
+    public static Cursor EmptyCursor()
+    {
+        var keep = new byte[32 * 32 / 8]; // one bit a pixel: all of the screen kept...
+        Array.Fill(keep, (byte)0xFF);
+        var handle = CreateCursor(IntPtr.Zero, 0, 0, 32, 32, keep, new byte[keep.Length]); // ...and nothing inverted
+        return handle == IntPtr.Zero ? Cursors.Default : new Cursor(handle);
+    }
+
     /// Puts a window above every other topmost window, without activating it.
     public static void RaiseTopmost(IntPtr hwnd, Rectangle bounds)
     {
