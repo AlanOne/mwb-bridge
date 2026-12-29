@@ -965,9 +965,12 @@ position, and `LastPos` then picks up the new one. Deltas stay exact even with t
 right on an edge, since the hook gets positions past it. It waits for 400ms
 and the third move, because MWB parks the cursor again on the first move after a
 switch and may click there to take the focus, then removes the hook. The
-position comes from Windows' own mouse history (`GetMouseMovePointsEx`),
-which doesn't include swallowed moves: the newest point that isn't the
-parked one. Until then the catcher shows no cursor. (Tested 2026-12-29 on a
+position comes from Windows' own mouse history (`GetMouseMovePointsEx`, 64
+points), read as soon as `ACTIVE` arrives: a real mouse's swallowed moves
+are in it too, each as the parked position plus that one move (live-found
+2026-12-29; injected ones aren't), so they soon push the crossing out, and
+everything within 200 pixels of the parked position is skipped. Until the
+cursor is back the catcher shows none. (Tested 2026-12-29 on a
 real PC against a copy of MWB's hook logic, not yet with MWB itself.)
 
 **Mac -> Windows.** On `HideMouse` with the left button held and a file

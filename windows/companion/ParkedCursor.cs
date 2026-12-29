@@ -67,6 +67,7 @@ sealed class ParkedCursor
     IntPtr _hook;
     DateTime _since;
     int _moves;
+    Point? _before; // where the cursor was when control left
 
     /// The cursor is back where it was, or can't be put back.
     public event Action? Done;
@@ -80,6 +81,15 @@ sealed class ParkedCursor
         Stop();
         _since = DateTime.UtcNow;
         _moves = 0;
+        // Now: every move from here on pushes it further out of the history.
+        var history = History(Cursor.Position).ToArray();
+        _before = CursorHistory.BeforeParking(history, PrimaryScreen, SystemInformation.VirtualScreen);
+        if (_before == null)
+        {
+            Log.Write($"[cursor] Windows doesn't say where the cursor was before it was parked, leaving it there (its last positions: {string.Join(" ", history.Take(8).Select(p => $"{p.X},{p.Y}"))}).");
+            Done?.Invoke();
+            return;
+        }
         _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(null), 0);
         if (_hook != IntPtr.Zero) return;
         Log.Write($"[cursor] Couldn't watch the mouse to put the cursor back: {Marshal.GetLastWin32Error()}");
@@ -113,25 +123,19 @@ sealed class ParkedCursor
         return result;
     }
 
-    static void PutBack()
+    static Rectangle PrimaryScreen => new(Point.Empty, SystemInformation.PrimaryMonitorSize);
+
+    void PutBack()
     {
         var parked = Cursor.Position;
-        var primary = SystemInformation.PrimaryMonitorSize;
-        var screen = new Rectangle(Point.Empty, primary);
         // Not where PowerToys leaves it: Windows may have control again.
-        if (!CursorHistory.IsParked(parked, screen)) return;
-        if (CursorHistory.BeforeParking(History(parked), screen, SystemInformation.VirtualScreen) is not Point before)
-        {
-            Log.Write($"[cursor] Windows doesn't say where the cursor was before it was parked at {parked}, leaving it there.");
-            return;
-        }
+        if (_before is not Point before || !CursorHistory.IsParked(parked, PrimaryScreen)) return;
         if (SetCursorPos(before.X, before.Y)) Log.Write($"[cursor] Put the cursor back at {before}, from {parked}.");
         else Log.Write($"[cursor] Couldn't put the cursor back at {before}: {Marshal.GetLastWin32Error()}");
     }
 
-    /// The cursor's last positions up to `now`, newest first. Moves
-    /// PowerToys sent to the other machine never reached the cursor, so they
-    /// aren't in it.
+    /// The cursor's last positions, newest first. `now`, where it is, only
+    /// has to be one of them for Windows to answer.
     static IEnumerable<Point> History(Point now)
     {
         var from = new MOUSEMOVEPOINT { X = now.X & 0xFFFF, Y = now.Y & 0xFFFF };

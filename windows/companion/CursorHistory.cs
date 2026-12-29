@@ -11,19 +11,25 @@ static class CursorHistory
     /// has control (`Common.HideMouseCursor`): the middle of the primary
     /// screen, 4 pixels down with "hide mouse at screen edge" on, else
     /// halfway down. Its own injected moves there can be off by a pixel.
-    public static bool IsParked(Point p, Rectangle primary) =>
-        Near(p.X, primary.Left + primary.Width / 2) && (Near(p.Y, 4) || Near(p.Y, primary.Top + primary.Height / 2));
+    public static bool IsParked(Point p, Rectangle primary) => NearParked(p, primary, 2);
 
-    static bool Near(int a, int b) => Math.Abs(a - b) <= 2;
+    static bool NearParked(Point p, Rectangle primary, int by) =>
+        Math.Abs(p.X - (primary.Left + primary.Width / 2)) <= by
+        && (Math.Abs(p.Y - 4) <= by || Math.Abs(p.Y - (primary.Top + primary.Height / 2)) <= by);
 
-    /// The latest of the cursor's positions (newest first) that isn't the
-    /// parked one, kept on the desktop: a move that ran into an edge can be
-    /// recorded past it. Null if there's none.
+    // More than the mouse moves between two of its reports.
+    const int OneMove = 200;
+
+    /// The latest of the cursor's positions (newest first) from before it
+    /// was parked, kept on the desktop: a move that ran into an edge can be
+    /// recorded past it. Null if there's none. Moves that PowerToys passed
+    /// to the other machine are in there too, each measured from the parked
+    /// position (live-found 2026-12-29), so everything around it is skipped.
     public static Point? BeforeParking(IEnumerable<Point> newestFirst, Rectangle primary, Rectangle desktop)
     {
         foreach (var p in newestFirst)
         {
-            if (IsParked(p, primary)) continue;
+            if (NearParked(p, primary, OneMove)) continue;
             return new Point(Math.Clamp(p.X, desktop.Left, desktop.Right - 1), Math.Clamp(p.Y, desktop.Top, desktop.Bottom - 1));
         }
         return null;

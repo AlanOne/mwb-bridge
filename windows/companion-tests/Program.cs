@@ -165,6 +165,9 @@ Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(0, 500), At(6, 500) },
 Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(-5, 500), At(1280, 4), At(1279, 4), At(9, 9) }, primary, primary) == At(0, 500), "a point past the edge counts as on it, and parking twice is skipped");
 Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(2600, 1500) }, primary, desktop) == At(2559, 1439), "the right and bottom edges are the last pixel");
 Check(CursorHistory.BeforeParking(new[] { At(1280, 4), At(-1920, 700) }, primary, desktop) == At(-1920, 700), "a screen left of the primary one has negative positions");
+Check(CursorHistory.BeforeParking(new[] { At(1285, 3), At(1240, -30), At(1280, 4), At(1310, 9), At(1280, 4), At(0, 500), At(6, 500) }, primary, desktop) == At(0, 500), "moves PowerToys took for the other machine, recorded around the parked position, are skipped");
+Check(CursorHistory.BeforeParking(new[] { At(1285, 3), At(1279, 5) }, primary, desktop) == null, "nothing but those leaves the cursor parked");
+Check(CursorHistory.BeforeParking(new[] { At(1290, 730), At(1280, 720), At(2559, 90) }, primary, primary) == At(2559, 90), "the same goes for the center of the screen");
 Check(CursorHistory.BeforeParking(new[] { At(1280, 4) }, primary, desktop) == null && CursorHistory.BeforeParking(Array.Empty<System.Drawing.Point>(), primary, desktop) == null, "no known position leaves the cursor parked");
 Check(CursorHistory.Unpack(0xFFFF, 0x01F4) == At(-1, 500), "the history's 16-bit positions can be negative");
 
