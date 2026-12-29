@@ -11,7 +11,11 @@ namespace MwbBridgeCompanion;
 /// machine as a move. It looks at the cursor again after each move it sends,
 /// though. So this moves the cursor in a mouse hook of its own, which being
 /// newer runs before PowerToys': that one still gets the move measured from
-/// the parked position, and then sees the new one.
+/// the parked position, and then sees the new one. The moves right after can
+/// still be measured from the parked position, if Windows was already
+/// handling them: PowerToys would take one for a jump across the screen
+/// (live-found 2026-12-29: it threw control back to Windows), so they're
+/// dropped, a few pixels each.
 sealed class ParkedCursor
 {
     const int WH_MOUSE_LL = 14;
@@ -51,12 +55,20 @@ sealed class ParkedCursor
     static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(400);
 
     readonly HookProc _proc; // kept alive for Windows
-    readonly System.Windows.Forms.Timer _check = new() { Interval = 500 };
+    readonly System.Windows.Forms.Timer _check = new() { Interval = 2500 };
     IntPtr _hook;
     DateTime _since;
     Point _spot;
+    Point? _parked; // where the cursor was put back from, once it was
+    int _good;    // moves since, in a row, measured from the new spot
+    int _dropped; // and ones that weren't
+    // As many good ones say that no more of the others are on their way.
+    const int GoodEnough = 5;
+    // More than are ever on their way: something parked the cursor again,
+    // and dropping on would freeze the mouse.
+    const int TooMany = 20;
 
-    /// The cursor is back (or can't be put back), so it may show again.
+    /// The cursor is back, so it may show again.
     public event Action? PutBack;
 
     public ParkedCursor()
@@ -65,17 +77,21 @@ sealed class ParkedCursor
         _check.Tick += (_, _) =>
         {
             _check.Stop();
-            if (Cursor.Position != _spot) Log.Write($"[cursor] It didn't stay at {_spot}: it's at {Cursor.Position} now.");
+            var now = Cursor.Position;
+            Log.Write($"[cursor] {(now == _spot ? "It's still there" : $"It didn't stay, it's at {now}")}, {Native.DescribeCursor()}, over {Native.DescribeWindowAt(now)}.");
         };
     }
 
     /// Puts the cursor at `spot` once PowerToys has settled in and the mouse
-    /// moves. The hook only stays until then, since every move waits for it.
+    /// moves. The hook only stays until just after, since every move waits for
+    /// it.
     public void Start(Point spot)
     {
         Stop();
         _spot = spot;
         _since = DateTime.UtcNow;
+        _parked = null;
+        _good = _dropped = 0;
         _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(null), 0);
         if (_hook == IntPtr.Zero) Log.Write($"[cursor] Couldn't watch the mouse to put the cursor back: {Marshal.GetLastWin32Error()}");
     }
@@ -94,15 +110,34 @@ sealed class ParkedCursor
 
     IntPtr OnMouse(int code, IntPtr wParam, IntPtr lParam)
     {
+        if (code < 0 || _hook == IntPtr.Zero || wParam != WM_MOUSEMOVE) return CallNextHookEx(_hook, code, wParam, lParam);
+        var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
         // Only a real move: PowerToys passes injected ones over (its own
         // included) without looking at the cursor.
-        var moved = code >= 0 && _hook != IntPtr.Zero && wParam == WM_MOUSEMOVE
-            && (Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam).Flags & LLMHF_INJECTED) == 0
-            && DateTime.UtcNow - _since >= Settle && Move();
+        if ((info.Flags & LLMHF_INJECTED) != 0) return CallNextHookEx(_hook, code, wParam, lParam);
+        if (_parked is Point parked)
+        {
+            if (CursorSpot.MeasuredFromParked(new Point(info.X, info.Y), parked, _spot))
+            {
+                _good = 0;
+                if (++_dropped <= TooMany) return 1; // as PowerToys does with every move it takes
+                Unhook();
+                Log.Write($"[cursor] Moves are still measured from {parked}, leaving the cursor to PowerToys.");
+                return CallNextHookEx(_hook, code, wParam, lParam);
+            }
+            var last = ++_good >= GoodEnough;
+            var passed = CallNextHookEx(_hook, code, wParam, lParam);
+            if (last && _hook != IntPtr.Zero) // not already, by a move that came in meanwhile
+            {
+                Unhook();
+                if (_dropped > 0) Log.Write($"[cursor] Dropped {_dropped} move(s) still measured from {parked}.");
+            }
+            return passed;
+        }
+        var moved = DateTime.UtcNow - _since >= Settle && Move();
         var result = CallNextHookEx(_hook, code, wParam, lParam);
         if (moved)
         {
-            Unhook();
             _check.Start();
             PutBack?.Invoke();
         }
@@ -111,11 +146,17 @@ sealed class ParkedCursor
 
     bool Move()
     {
-        var parked = Cursor.Position;
+        var at = Cursor.Position;
         // Not where PowerToys leaves it: Windows may have control again.
-        if (!CursorSpot.IsParked(parked, new Rectangle(Point.Empty, SystemInformation.PrimaryMonitorSize))) return false;
-        if (SetCursorPos(_spot.X, _spot.Y)) Log.Write($"[cursor] Put the cursor back at {_spot}, from {parked}.");
-        else Log.Write($"[cursor] Couldn't put the cursor back at {_spot}: {Marshal.GetLastWin32Error()}");
+        if (!CursorSpot.IsParked(at, new Rectangle(Point.Empty, SystemInformation.PrimaryMonitorSize))) return false;
+        if (!SetCursorPos(_spot.X, _spot.Y))
+        {
+            Log.Write($"[cursor] Couldn't put the cursor back at {_spot}: {Marshal.GetLastWin32Error()}");
+            Unhook();
+            return false;
+        }
+        Log.Write($"[cursor] Put the cursor back at {_spot}, from {at}.");
+        _parked = at;
         return true;
     }
 }

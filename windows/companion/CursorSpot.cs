@@ -18,6 +18,12 @@ static class CursorSpot
 
     const int OneMove = 100;
 
+    /// Whether a move to `to` was measured from where the cursor was parked
+    /// rather than from `spot`, where it has been put since.
+    public static bool MeasuredFromParked(Point to, Point parked, Point spot) => Distance(to, parked) < Distance(to, spot);
+
+    static double Distance(Point a, Point b) => Math.Sqrt(Math.Pow(a.X - b.X, 2) + Math.Pow(a.Y - b.Y, 2));
+
     /// The spot on the whole desktop's edge that the bridge named, or null
     /// if it's an edge this app doesn't know.
     public static Point? LeftAt(LeftAtMsg left, Rectangle desktop)

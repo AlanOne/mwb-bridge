@@ -962,10 +962,14 @@ So the companion calls `SetCursorPos` inside a low-level mouse hook of its
 own, just before passing a real move on: a newer hook runs first, the move
 it passes on was still measured from the parked position, and `LastPos`
 then picks up the new one. Deltas stay exact even with the cursor right on
-an edge, since the hook gets positions past it. It waits 400ms first,
-because MWB may click at the parked position after a switch, to take the
-focus, and removes the hook once the cursor is moved. Until then the
-catcher hides the cursor.
+an edge, since the hook gets positions past it. A move Windows was already
+handling is still measured from the parked position, though, which MWB
+would send as a jump across the screen (live-found 2026-12-29: it pushed
+the Mac's cursor off the edge and back to Windows about half the time). So
+the hook drops those, and goes once five moves in a row were measured from
+the new position. It waits 400ms before moving the cursor, because MWB may
+click at the parked position after a switch, to take the focus. Until then
+the catcher hides the cursor.
 
 Where it left comes from the Mac: the first `Mouse` package after a switch
 over an edge is absolute (also in relative mode) and at the facing edge,

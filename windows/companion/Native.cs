@@ -109,6 +109,27 @@ static class Native
     [DllImport("user32.dll", SetLastError = true)]
     static extern IntPtr CreateCursor(IntPtr instance, int xHotSpot, int yHotSpot, int width, int height, byte[] andMask, byte[] xorMask);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct CURSORINFO
+    {
+        public int Size;
+        public int Flags;
+        public IntPtr Cursor;
+        public POINT Position;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool GetCursorInfo(ref CURSORINFO info);
+
+    /// Whether Windows shows the cursor, and as what, for the log.
+    public static string DescribeCursor()
+    {
+        var info = new CURSORINFO { Size = Marshal.SizeOf<CURSORINFO>() };
+        if (!GetCursorInfo(ref info)) return $"unknown state ({Marshal.GetLastWin32Error()})";
+        var shape = info.Cursor == Cursors.Default.Handle ? "arrow" : $"cursor 0x{info.Cursor.ToInt64():x}";
+        return info.Flags switch { 0 => "hidden", 1 => $"shown as {shape}", 2 => "suppressed (touch or pen)", _ => $"flags {info.Flags}" };
+    }
+
     /// A cursor that shows nothing.
     public static Cursor EmptyCursor()
     {

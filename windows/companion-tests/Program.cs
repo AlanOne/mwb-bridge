@@ -165,6 +165,8 @@ LeftAtMsg LeftAt(string json) => FrameConnection.Parse<LeftAtMsg>(System.Text.En
 Check(CursorSpot.LeftAt(LeftAt("{\"edge\":\"left\",\"along\":0.5}"), desktop) == At(-1920, 720), "the left edge is the whole desktop's");
 Check(CursorSpot.LeftAt(LeftAt("{\"edge\":\"right\",\"along\":1.0}"), desktop) == At(2559, 1439), "the right and bottom edges are the last pixel");
 Check(CursorSpot.LeftAt(LeftAt("{\"edge\":\"top\",\"along\":0.0}"), desktop) == At(-1920, 0) && CursorSpot.LeftAt(LeftAt("{\"edge\":\"bottom\",\"along\":0.25}"), desktop) == At(-800, 1439), "top and bottom go from the left");
+Check(CursorSpot.MeasuredFromParked(At(1283, 4), At(1280, 4), At(0, 330)) && CursorSpot.MeasuredFromParked(At(1200, -60), At(1280, 4), At(0, 330)), "a move still measured from the parked position is told apart");
+Check(!CursorSpot.MeasuredFromParked(At(-9, 333), At(1280, 4), At(0, 330)) && !CursorSpot.MeasuredFromParked(At(60, 300), At(1280, 4), At(0, 330)), "one measured from where the cursor is now isn't");
 Check(CursorSpot.LeftAt(LeftAt("{\"edge\":\"up\",\"along\":0.5}"), desktop) == null, "an edge it doesn't know leaves the cursor parked");
 Check(CursorSpot.LeftAt(LeftAt("{\"edge\":\"left\",\"along\":7}"), desktop) == At(-1920, 1439), "a point past the edge's end is kept on it");
 
